@@ -474,24 +474,29 @@ class WriteResult(str):
     ``None`` when no fold relation applies or its exactness is unknown.
     ``replayed`` marks a response from a committed capture receipt.
     ``keeper_content`` is the text of the row that a fresh add folded into; it
-    stays in memory and is None for a stored row and for a replay."""
+    stays in memory and is None for a stored row and for a replay.
+    ``tagged_neighbors`` are the IDs of other rows whose tags this write changed;
+    the caller reconciles their procedures after the commit (issue #768)."""
 
     warnings: list
     deduped: bool
     fold_exact: bool | None
     replayed: bool
     keeper_content: str | None
+    tagged_neighbors: list[str]
 
     def __new__(cls, memory_id: str, *, warnings: list | None = None,
                 deduped: bool = False, fold_exact: bool | None = None,
                 replayed: bool = False,
-                keeper_content: str | None = None) -> "WriteResult":
+                keeper_content: str | None = None,
+                tagged_neighbors: list[str] | None = None) -> "WriteResult":
         obj = super().__new__(cls, memory_id)
         obj.warnings = list(warnings or [])
         obj.deduped = deduped
         obj.fold_exact = fold_exact
         obj.replayed = replayed
         obj.keeper_content = keeper_content
+        obj.tagged_neighbors = list(tagged_neighbors or [])
         return obj
 
 
@@ -2670,7 +2675,7 @@ def add_memory(
             _append_embedding_unavailable(warns, _prepared_embedding)
         print(f"[zmem] added memory {mid} (ns={namespace}, type={type_}, signal={signal}, conf={confidence}"
               f"{', embedded' if emb is not None else ''})")
-        return WriteResult(mid, warnings=warns)
+        return WriteResult(mid, warnings=warns, tagged_neighbors=link_report["tagged"])
     except Exception:
         if started_tx and conn.in_transaction:
             conn.rollback()
@@ -2899,11 +2904,20 @@ def dedup_metadata_changes(
     *, trust_delta: float = 0.0, marker_tags: str = "",
 ) -> dict:
     """Compute the keeper's canonical metadata changes without writing to a store."""
+    return _dedup_changes(keeper, new_confidence, new_signal, new_tags,
+                          trust_delta=trust_delta, marker_tags=marker_tags)[0]
+
+
+def _dedup_changes(
+    keeper, new_confidence: float, new_signal: str, new_tags: str,
+    *, trust_delta: float, marker_tags: str,
+) -> tuple[dict, int]:
+    """The changes, and the number of tags that did not fit in the keeper."""
     merged_confidence = max(keeper["confidence"], new_confidence)
     old_rank = _SIGNAL_RANK.get(keeper["signal"], 1)
     new_rank = _SIGNAL_RANK.get(new_signal, 1)
     merged_signal = new_signal if new_rank > old_rank else keeper["signal"]
-    merged_tags = _merge_tag_strings(keeper["tags"], new_tags, marker_tags)
+    merged_tags, left_out = join_tags(keeper["tags"], new_tags, marker_tags)
     merged_trust = keeper["trust_score"]
     if trust_delta:
         merged_trust = round(max(0.0, min(1.0, merged_trust + trust_delta)), 10)
@@ -2918,7 +2932,7 @@ def dedup_metadata_changes(
     ):
         if value != prior:
             changes[column] = value
-    return changes
+    return changes, left_out
 
 
 def _merge_on_dedup(
@@ -2951,7 +2965,7 @@ def _merge_on_dedup(
     if not row:
         return 0
 
-    changes = dedup_metadata_changes(
+    changes, left_out = _dedup_changes(
         row, new_confidence, new_signal, new_tags,
         trust_delta=trust_delta, marker_tags=marker_tags,
     )
@@ -2965,7 +2979,7 @@ def _merge_on_dedup(
         "UPDATE memory SET " + ", ".join(assignments) + " WHERE id=?",
         (*params, mid),
     )
-    return join_tags(row["tags"], new_tags, marker_tags)[1]
+    return left_out
 
 def supersede_memory(
     conn: sqlite3.Connection, mid: str, reason: str = "", *, at: str | None = None,
@@ -3966,7 +3980,8 @@ def update_memory(
             _append_embedding_unavailable(warns, _prepared_embedding)
         print(f"[zmem] updated memory {mid} -> {new_id} (ns={ns}, type={type_eff}, "
               f"signal={sig_eff}, conf={conf_eff}, taint={incoming_taint})")
-        return WriteResult(new_id, warnings=warns), True
+        return WriteResult(new_id, warnings=warns,
+                           tagged_neighbors=link_report["tagged"]), True
     except Exception:
         if started_tx and conn.in_transaction:
             conn.rollback()

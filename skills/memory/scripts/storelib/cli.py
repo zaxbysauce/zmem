@@ -75,10 +75,12 @@ from storelib.inject import (INJECTION_LANES, INJECTION_MOMENTS,
                              select_and_budget_for_injection)
 from storelib.cross_encoder import cli_allowed as _ce_cli_allowed
 from storelib.recall import _declared_vec0_dim, reembed_embeddings
-from storelib.rekey import (MapError, apply_namespace_map, assert_store_schema_compatible,
+from storelib.rekey import (MapError, VectorRelinkRefused, apply_namespace_map,
+                            apply_vector_relink, assert_store_schema_compatible,
                             embedding_census, load_vec_extension,
                             load_vec_extension_if_available, open_readonly_store, parse_namespace_map,
-                            preview_namespace_map, structured_embedding_census)
+                            plan_vector_relink, preview_namespace_map,
+                            structured_embedding_census)
 from storelib.readonly import open_readonly as open_readonly_snapshot
 from storelib.schema import ALLOWED_SIGNALS, ALLOWED_TYPES, ALLOWED_TAINTS, CAPTURE_MODES, GLOBAL_NAMESPACE, STATE_EXPIRY_CLASSES, STORE_PATH, _acquire_open_lease, _acquire_writer_lease, assert_embedding_compatible, _prepare_store, _release_writer_lease, _wait_for_maintenance_clear, connect, _host as _schema_host, now_iso, SUPPORTED_SCHEMA_VERSION
 from storelib.sync import EXPORT_PACK_DEFAULT_GLOBAL_LIMIT, EXPORT_PACK_DEFAULT_MAX_BYTES, EXPORT_PACK_DEFAULT_MIN_CONFIDENCE, EXPORT_PACK_DEFAULT_PROJECT_LIMIT, cmd_export_jsonl, cmd_export_pack, cmd_ingest_jsonl, cmd_ingest_jsonl_strict
@@ -823,6 +825,57 @@ def _knowledge_read_many(args, config, workflow) -> int:
     return code
 
 
+def _knowledge_reconcile(args, config, workflow) -> int:
+    """``knowledge reconcile``: a read-only preview.  ``--confirm`` is checked
+    on the read-only handle first, so a refused token writes nothing, and once
+    more on the writer's handle under the lease."""
+    import json as _json
+
+    def _reconcile_with(conn, *, apply: bool) -> dict:
+        return workflow.reconcile(
+            conn=conn, target_id=args.target, logical_key=args.key,
+            namespace=args.namespace, config=config, confirm=args.confirm,
+            apply=apply)
+
+    lease = conn = None
+    stdout = sys.stdout
+    try:
+        handle = _connect_existing_store_readonly()
+        try:
+            result = _reconcile_with(handle.conn, apply=False)
+        finally:
+            handle.close()
+        if args.confirm is not None and result["ok"]:
+            sys.stdout = sys.stderr  # the writer's progress lines
+            _wait_for_maintenance_clear("knowledge")
+            if _schema_host is not None:
+                _schema_host.assert_local_fs(STORE_PATH.resolve().parent)
+            lease = _acquire_writer_lease("knowledge-reconcile")
+            _require_supported_schema_stamp()
+            conn = _connect_existing_store()
+            assert_store_schema_compatible(conn, STORE_PATH)
+            result = _reconcile_with(conn, apply=True)
+    finally:
+        sys.stdout = stdout
+        if conn is not None:
+            conn.close()
+        _release_writer_lease(lease)
+    if args.json:
+        print(_json.dumps(result, ensure_ascii=False))
+    else:
+        print(f"[zmem] knowledge reconcile: {args.target}:{args.key} "
+              f"state={result['state']} note={result['note'] or '-'} "
+              f"applied={'yes' if result['applied'] else 'no'}")
+        problem = result.get("error") or result.get("warning")
+        if problem:
+            print(f"[zmem] knowledge: {problem}", file=sys.stderr)
+        for action in result["next_actions"]:
+            print(f"  next: {action}")
+        if result["confirm"]:
+            print(f"  token: {result['confirm']}")
+    return 0 if result["ok"] else 1
+
+
 def _cmd_knowledge(args) -> int:
     """The explicit knowledge-companion surface (PR1, 2026-11-13).
 
@@ -896,7 +949,8 @@ def _cmd_knowledge(args) -> int:
     # open, target write, or hub call.  The read-only surfaces
     # (read/check/status) are NOT gated: verification stays available with
     # capture switched off.
-    if sub in ("capture", "flush", "retry") and \
+    if (sub in ("capture", "flush", "retry")
+            or getattr(args, "confirm", None) is not None) and \
             (os.environ.get("ZMEM_CAPTURE", "1") or "").strip() == "0":
         return _fail(
             "knowledge %s is disabled: ZMEM_CAPTURE=0 (the operator kill "
@@ -918,6 +972,22 @@ def _cmd_knowledge(args) -> int:
                 "knowledge read-many reads the local store only; in remote "
                 "profile use 'knowledge read' for each note")
         return _knowledge_read_many(args, config, _workflow)
+    if sub == "reconcile":
+        try:
+            _workflow._refuse_credential_name(args.namespace, mode)
+            if mode == "remote":
+                return _fail(
+                    "knowledge reconcile checks the local store only; in "
+                    "remote profile use 'knowledge check' for each note")
+            refused = _require_known_target()
+            if refused is not None:
+                return refused
+            return _knowledge_reconcile(args, config, _workflow)
+        except (_workflow.WorkflowError, JournalError, DeliveryError) as exc:
+            return _fail(str(exc))
+        except (FileNotFoundError, RuntimeError, sqlite3.Error,
+                OSError) as exc:
+            return _fail(f"store unavailable: {exc}")
 
     # default_journal pre-creates the sidecar dir (journal lock order)
     journal = _workflow.default_journal()
@@ -1051,6 +1121,14 @@ def _cmd_knowledge(args) -> int:
             elif not result.get("ok"):
                 print(f"[zmem] knowledge: pointer {status}: "
                       f"{pointer.get('detail', '')}", file=sys.stderr)
+            elif result.get("previous_note") in ("absent", "retired"):
+                print(f"[zmem] knowledge: the previous note was "
+                      f"{result['previous_note']}", file=sys.stderr)
+            if result.get("warning"):
+                print(f"[zmem] knowledge: {result['warning']}",
+                      file=sys.stderr)
+            for action in result.get("next_actions") or ():
+                print(f"[zmem] knowledge: next: {action}", file=sys.stderr)
             return _capture_exit(result)
 
         # read / check / status: read-only surfaces.
@@ -1193,6 +1271,9 @@ def _cmd_knowledge(args) -> int:
                 print(f"[zmem] knowledge: "
                       f"{result.get('error') or 'retry refused'}",
                       file=sys.stderr)
+                for action in result.get("next_actions") or ():
+                    print(f"[zmem] knowledge: next: {action}",
+                          file=sys.stderr)
             return _emit(result, exit_code=1)
 
         # status
@@ -1235,7 +1316,8 @@ def _cmd_knowledge(args) -> int:
             pointer = row["pointer"]
             if pointer is None:
                 print(f"  pointer: {row['target']}:{row['key']} "
-                      f"(no verified pointer)")
+                      + ("(retired)" if row["retired"]
+                         else "(no verified pointer)"))
             else:
                 print(f"  pointer: {row['target']}:{row['key']} "
                       f"v{pointer['version']} row={pointer['row_id']} "
@@ -1313,12 +1395,29 @@ _FLUSH_BUDGET_S = 120.0
 _FLUSH_CHUNK_TIMEOUT_S = 120.0
 
 
+def _flush_chunks(lines: list[str], max_ops: int):
+    """Split the queue by both limits of apply-ops (issue #768). Each line is
+    ASCII and not above APPLY_OPS_MAX_INPUT_BYTES."""
+    chunk: list[str] = []
+    size = 0
+    for line in lines:
+        if chunk and (len(chunk) == max_ops
+                      or size + len(line) > APPLY_OPS_MAX_INPUT_BYTES):
+            yield chunk
+            chunk, size = [], 0
+        chunk.append(line)
+        size += len(line) + 2  # a text pipe writes CRLF on Windows
+    if chunk:
+        yield chunk
+
+
 def _cmd_ops_flush(conn, args) -> int:
-    """Apply pending queued operations to the LOCAL store in
-    FLUSH_CHUNK-sized apply-ops batches and mark each chunk's receipts
-    (issue #374, #705). A failing chunk keeps the earlier chunks' receipts
-    marked and leaves the rest pending; the aggregate JSON carries
-    ``ok: false`` and exit is 1. ``expired_total`` (issue #703) reports
+    """Apply pending queued operations to the LOCAL store in apply-ops
+    batches within its count and size limits, and mark each chunk's receipts
+    (issue #374, #705, #768). An operation that is above the size limit alone
+    is refused, so it does not block the others. A failing chunk keeps the
+    earlier chunks' receipts marked and leaves the rest pending; the aggregate
+    JSON carries ``ok: false`` and exit is 1. ``expired_total`` (issue #703) reports
     the durable expired-journal rows no longer pending."""
     import json as _json
     from fleet import opqueue as _opqueue
@@ -1336,15 +1435,24 @@ def _cmd_ops_flush(conn, args) -> int:
     store_py = Path(__file__).resolve().parents[1] / "store.py"
     import subprocess as _sp
     flush_started = time.monotonic()
-    all_receipts: list = []
-    chunk_index = 0
+    lines = [_json.dumps({"op_id": e.get("op_id"), "op": e.get("op"),
+                          "args": e.get("args", {})}) for e in pending]
+    all_receipts: list = [
+        {"op_id": e.get("op_id"), "op": e.get("op"), "status": "rejected",
+         "canonical_id": None, "deduped": False, "error": "operation_too_large"}
+        for e, line in zip(pending, lines)
+        if len(line) > APPLY_OPS_MAX_INPUT_BYTES]
+    if all_receipts:
+        print("[zmem] ops-flush: %d operation(s) above the %d byte limit of "
+              "apply-ops refused" % (len(all_receipts), APPLY_OPS_MAX_INPUT_BYTES),
+              file=sys.stderr)
+        _opqueue.mark_receipts("local", all_receipts, env)
+        lines = [line for line in lines
+                 if len(line) <= APPLY_OPS_MAX_INPUT_BYTES]
     ok = True
-    for start in range(0, len(pending), _opqueue.FLUSH_CHUNK):
-        chunk = pending[start:start + _opqueue.FLUSH_CHUNK]
-        chunk_index += 1
-        batch = [{"op_id": e.get("op_id"), "op": e.get("op"),
-                  "args": e.get("args", {})} for e in chunk]
-        payload = chr(10).join(_json.dumps(op) for op in batch)
+    for chunk_index, chunk in enumerate(
+            _flush_chunks(lines, _opqueue.FLUSH_CHUNK), start=1):
+        payload = chr(10).join(chunk)
         remaining_s = _FLUSH_BUDGET_S - (time.monotonic() - flush_started)
         if remaining_s <= 0:
             print("[zmem] ops-flush: total apply-ops budget exhausted before "
@@ -3443,7 +3551,7 @@ def _cmd_renew(conn: sqlite3.Connection, args) -> int:
         print(f"[zmem] renew refused: {exc}", file=sys.stderr)
         return 2
     _session_write_marker("")
-    for memory_id in (args.id, str(result)):
+    for memory_id in (args.id, str(result), *result.tagged_neighbors):
         procedure_cli.reconcile_after_source_change(conn, memory_id)
     if args.json:
         print(json.dumps({"id": str(result), "result": "renewed", "renewed_from": args.id,
@@ -4010,6 +4118,8 @@ def _run_capture_replay(conn, *, limit=1, if_idle=False):
                                          inference_lease=lease)
             if effect.deduped:
                 procedure_cli.reconcile_after_source_change(target_conn, str(effect))
+            for memory_id in effect.tagged_neighbors:
+                procedure_cli.reconcile_after_source_change(target_conn, memory_id)
             return effect
 
         # The normal writer may include content in progress output.
@@ -5470,7 +5580,14 @@ def _build_parser(only: str | None = None):
     p_reembed.add_argument("--json", action="store_true",
                            help="structured census with categories, examples, generation, and legacy totals; "
                                 "snapshot unavailable returns status unavailable and exit 2 "
-                                "(requires --check)")
+                                "(requires --check or --relink)")
+    p_reembed.add_argument("--relink", action="store_true",
+                           help="plan, as JSON, which missing index keys the "
+                                "vectors in the store can restore without a "
+                                "model; writes nothing without --token")
+    p_reembed.add_argument("--token", default=None,
+                           help="with --relink: the token of the exact plan to "
+                                "apply once, after a verified snapshot")
 
 
     p_consolidate = _add_parser("consolidate", help="merge near-duplicate memories")
@@ -6127,6 +6244,18 @@ def _build_parser(only: str | None = None):
     k_retry.add_argument("--key", required=True)
     k_retry.add_argument("--namespace", default="user:global")
     k_retry.add_argument("--json", action="store_true")
+    k_rec = knowledge_sub.add_parser(
+        "reconcile",
+        help="name the state of one note (current, edited, absent, retired, "
+             "restored, interrupted, unlinked); read-only without --confirm "
+             "(local profile)")
+    k_rec.add_argument("--target", required=True)
+    k_rec.add_argument("--key", required=True)
+    k_rec.add_argument("--namespace", default="user:global")
+    k_rec.add_argument("--confirm", default=None, metavar="TOKEN",
+                       help="the token of a preview: bring a retired pointer "
+                            "back")
+    k_rec.add_argument("--json", action="store_true")
     k_status = knowledge_sub.add_parser(
         "status", help="config, journal, delivery queue and pointer state")
     k_status.add_argument("--target", default=None)
@@ -6836,8 +6965,14 @@ def main(*, lean: bool = False):
                            or args.profile is not None or args.batch_supplied):
             ap.error("reembed: --check is exclusive with --all, --dry-run, "
                      "--confirm, --profile, and --batch")
-        if getattr(args, "json", False) and not args.check:
-            ap.error("reembed: --json requires --check")
+        if args.relink and (args.check or args.all or args.dry_run or args.confirm
+                            or args.profile is not None or args.batch_supplied):
+            ap.error("reembed: --relink is exclusive with --check, --all, "
+                     "--dry-run, --confirm, --profile, and --batch")
+        if args.token is not None and not args.relink:
+            ap.error("reembed: --token requires --relink")
+        if getattr(args, "json", False) and not (args.check or args.relink):
+            ap.error("reembed: --json requires --check or --relink")
 
     if args.cmd == "rekey-namespace" and args.map_path is not None:
         if args.dry_run == args.confirm:
@@ -7148,6 +7283,42 @@ def main(*, lean: bool = False):
                 check_conn.close()
             if check_handle is not None:
                 check_handle.close()
+
+    # Early like --check, because the shared open can migrate, rekey
+    # or create the index before the plan is read or the snapshot is made.
+    if args.cmd == "reembed" and args.relink:
+        from storelib.pure_read import _require_migrated
+
+        relink_lease = None
+        relink_conn = None
+        try:
+            if _schema_host is not None:
+                _schema_host.assert_local_fs(STORE_PATH.resolve().parent)
+            if args.token is None:
+                relink_conn = open_readonly_snapshot(
+                    STORE_PATH, pin_snapshot=True, copy_quiet_wal=True)
+            else:
+                relink_lease = _acquire_writer_lease("reembed")
+                relink_conn = _connect_existing_store()
+            assert_store_schema_compatible(relink_conn, STORE_PATH)
+            _require_migrated(relink_conn)
+            load_vec_extension_if_available(relink_conn)
+            if args.token is None:
+                relink_conn.execute("BEGIN")
+                answer = plan_vector_relink(relink_conn, STORE_PATH)
+            else:
+                answer = apply_vector_relink(relink_conn, STORE_PATH, args.token)
+            relink_code = 0
+        except VectorRelinkRefused as exc:
+            answer, relink_code = {"status": "refused", "reason": str(exc)}, 1
+        except (RuntimeError, OSError, ValueError, sqlite3.Error) as exc:
+            answer, relink_code = {"status": "unavailable", "reason": str(exc)}, 2
+        finally:
+            if relink_conn is not None:
+                relink_conn.close()
+            _release_writer_lease(relink_lease)
+        print(json.dumps(answer, sort_keys=True, separators=(",", ":")))
+        sys.exit(relink_code)
 
     if args.cmd == "fts-maintenance":
         if not getattr(args, "json", False):
@@ -8845,6 +9016,8 @@ def main(*, lean: bool = False):
                 _session_write_marker(args.source_ref)
                 if res.deduped:
                     procedure_cli.reconcile_after_source_change(conn, str(res))
+                for memory_id in res.tagged_neighbors:
+                    procedure_cli.reconcile_after_source_change(conn, memory_id)
                 if args.json:
                     # Structured write result (issue #65, 10.8): consumed by
                     # the MCP/Hermes add surfaces so remote write warnings
@@ -9087,6 +9260,8 @@ def main(*, lean: bool = False):
                 procedure_cli.reconcile_after_source_change(conn, args.id)
                 if str(res) != args.id:
                     procedure_cli.reconcile_after_source_change(conn, str(res))
+                for memory_id in res.tagged_neighbors:
+                    procedure_cli.reconcile_after_source_change(conn, memory_id)
                 if args.json:
                     result = {
                         "id": str(res),

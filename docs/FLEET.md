@@ -217,10 +217,53 @@ it, so a matrix-only edit fails CI), never a silent edit.
 |---|---|---|
 | Claude Code | 2.1.283 | Fleet-hub install fact at issue #280 filing (2026-10-05); no in-repo numeric pin exists. |
 | Codex CLI | 0.160.0 | Fleet-hub install fact at issue #280 filing (2026-10-05); no in-repo numeric pin exists. |
-| OpenCode | 1.18.30 | Fleet-hub install fact at issue #280 filing (2026-10-05); the native OpenCode plugin registers a split surface — passive recall via `experimental.chat.system.transform`, precompact via `experimental.session.compacting`, explicit recall via `zmem_recall`/`zmem_session_start`, and explicit fleet capture via `zmem_add`. The capture tool derives `session:<OpenCode session>` provenance itself, routes remote writes to the authenticated hub (including its namespace guard and attribution), and has no local fallback; session-start and automatic capture/retention moments remain `capability_gap`. In fleet mode `zmem_recall` calls the hub `recall` tool and names the cause when no search ran. A PostgreSQL hub gives OpenCode no memory: the adapter cannot acknowledge a reservation and the hub has no `recall` tool, so the plugin shows one toast per top-level session and adds a system line, repeated on every step until the final answer of a user turn that carried it completes without error (at most 10 user turns per session, or about 3 turns when the host reports no reply). The archive keeps the first and last 2,000 characters of each tool output. The OpenCode transcript archive masks secret shapes, so it can lose text that only looks like one (for example `PASS: tests/foo.sh` at the start of a line). On Linux and macOS the default archive (`<ZMEM_DATA>/transcripts/opencode`) is private to the user: before each write the adapter sets the folder to 0700 and the session file to 0600, also when an earlier version made them, so other accounts (for example a backup or service user) lose access to that folder. Files of an earlier version stay as they were until the first write after the upgrade. A program that had such a file open before keeps its read access, also to later text, until it closes the file. The adapter writes no turn and prints one line on stderr for each turn when a mount ignores the mode change, or when the folder or the file is a symlink or has another owner; symlinks higher in the path are followed. The remedy is to set `ZMEM_OPENCODE_TRANSCRIPTS` to another folder: the adapter does not change modes there, so choose a private folder: files there follow your umask, and they now hold assistant text and tool output. A `~` at the start of that variable now means the home folder, as in `mine-history`; files that an earlier version wrote to a folder named `~` are not moved. A nested host that inherits `ZMEM_OPENCODE_TRANSCRIPTS` while its `ZMEM_DATA` differs does not harden the folder; the outer host normally has already made it private. A symlink to the default folder, or another letter case on macOS, counts as another folder. Windows has no such mode bits: there the ACL of the data folder applies, and the adapter does not check it. An explicit `zmem_recall` takes a `global_limit`; see [OpenCode fleet recall bound](#opencode-fleet-recall-bound). With `limit` 0 a hub is not searched: the answer is empty, with the reason `zero-limit`. With a local store, `limit` 0 stops only the project rows. |
+| OpenCode | 1.18.30 | Fleet-hub install fact at issue #280 filing (2026-10-05); the native OpenCode plugin registers a split surface — passive recall via `experimental.chat.system.transform`, precompact via `experimental.session.compacting`, explicit recall via `zmem_recall`/`zmem_session_start`, and explicit fleet capture via `zmem_add`. The capture tool derives `session:<OpenCode session>` provenance itself, routes remote writes to the authenticated hub (including its namespace guard and attribution), and has no local fallback; session-start and automatic capture/retention moments remain `capability_gap`. In fleet mode `zmem_recall` calls the hub `recall` tool and names the cause when no search ran. One user turn has one memory text; see [OpenCode memory in a user turn](#opencode-memory-in-a-user-turn). A PostgreSQL hub gives memory to an OpenCode compaction, through a reservation, and none to a conversation: the adapter cannot acknowledge a reservation and the hub has no `recall` tool, so the plugin shows one toast per top-level session and adds a system line, repeated on every step until the final answer of a user turn that carried it completes without error (at most 10 user turns per session, or about 3 turns when the host reports no reply). The archive keeps the first and last 2,000 characters of each tool output. The OpenCode transcript archive masks secret shapes, so it can lose text that only looks like one (for example `PASS: tests/foo.sh` at the start of a line). On Linux and macOS the default archive (`<ZMEM_DATA>/transcripts/opencode`) is private to the user: before each write the adapter sets the folder to 0700 and the session file to 0600, also when an earlier version made them, so other accounts (for example a backup or service user) lose access to that folder. Files of an earlier version stay as they were until the first write after the upgrade. A program that had such a file open before keeps its read access, also to later text, until it closes the file. The adapter writes no turn and prints one line on stderr for each turn when a mount ignores the mode change, or when the folder or the file is a symlink or has another owner; symlinks higher in the path are followed. The remedy is to set `ZMEM_OPENCODE_TRANSCRIPTS` to another folder: the adapter does not change modes there, so choose a private folder: files there follow your umask, and they now hold assistant text and tool output. A `~` at the start of that variable now means the home folder, as in `mine-history`; files that an earlier version wrote to a folder named `~` are not moved. A nested host that inherits `ZMEM_OPENCODE_TRANSCRIPTS` while its `ZMEM_DATA` differs does not harden the folder; the outer host normally has already made it private. A symlink to the default folder, or another letter case on macOS, counts as another folder. Windows has no such mode bits: there the ACL of the data folder applies, and the adapter does not check it. An explicit `zmem_recall` takes a `global_limit`; see [OpenCode fleet recall bound](#opencode-fleet-recall-bound). With `limit` 0 a hub is not searched: the answer is empty, with the reason `zero-limit`. With a local store, `limit` 0 stops only the project rows. |
 | Hermes | 0.21.1 | In-repo source pin `cdf4c76` (`scripts/host_canary.py` default; `tests/fixtures/canary/hermes/cdf4c76.json`; asserted by `tests/test_host_canary.py`). Present at the issue's pinned base 80b39602 and unchanged at d116a67. |
 | ZCode | 3.15.3 | **Disclosed deviation:** AC4 asks for "the versions their adapters in this repo target", but the repo contains no numeric ZCode host pin anywhere (checked the plugin manifests, the canary, README, and docs/CLAIMS-AUDIT at both 80b39602 and d116a67). The floor recorded here is `ZCode.exe` ProductVersion 3.15.3.8237, probed on the dev box on 2026-10-15 — the host generation the `hooks.zcode.json` process-hook adapter actually runs on — and is a probe, not an adapter-targeted pin. |
 | DeepSeek (dsh) | 0.2.1-rc.2 | Native Cordis adapter (`deepseek-plugin/`, issues #374/#375). The peerDependencies in `deepseek-plugin/package.json` pin the exact published `@deepseek-ai/*` set the adapter was probed against; **preview-scoped** — first-class support claims require the passing native canary at `docs/host-gate-evidence/deepseek/` (currently `win32`/`headless` only). |
+
+### OpenCode memory in a user turn
+
+To install the adapter, add the folder `opencode-plugin` of a ZMem checkout to
+`plugin` in the OpenCode configuration. First run `npm ci` in that folder to
+install its dependencies.
+OpenCode reads the entry from `package.json` (`server.mjs`) and refuses
+`index.mjs` as an entry, because that module also exports values that are not
+plugins. At load the plugin writes its version and the configured transport to
+the OpenCode log, without a check that the store or the hub is there.
+`store.py doctor` shows the version on disk and the transport that its own
+environment gives, or `unavailable`. To remove the adapter, remove the folder from `plugin` and restart
+OpenCode: the held text is only in the memory of that process.
+
+OpenCode builds the system prompt again for every model call, but a hub gives a
+row to a session once. The plugin therefore asks for memory at the first
+conversation step of a user prompt, and every later step and provider retry of
+that turn gets the same text. A new prompt asks again, also a prompt that waits
+while OpenCode works: it starts a new turn in the same run. With a hub, the
+memory of the earlier prompt is then gone for the rest of that run.
+
+- A title request before that step gets no memory and uses no rows. OpenCode
+  does not tell this hook which requests are titles, so a title request during
+  the turn gets the held text, without another call to the hub.
+- A compaction gets its rows through a reservation that is never acknowledged,
+  so they stay available to the conversation. A hub before 0.109.0 cannot
+  reserve: there, a compaction gets no memory. A PostgreSQL hub gives a
+  compaction memory in this way, but a conversation none.
+- An empty answer is asked for once more in the same turn, because a failed call
+  can look empty. After two empty answers the turn has no memory.
+- The text is released when the session becomes idle or is deleted, at the next
+  prompt, and when the plugin is disposed. The plugin holds at most 256 sessions
+  and 4 MiB. A memory that is purged, superseded or expired during a turn, or
+  whose access is revoked, stays in the prompt until that turn ends.
+- The hub counts rows as delivered when it selects them. A turn that is
+  cancelled after that, or an answer that is lost, uses up its rows for the
+  session (6 hours). A new prompt that arrives while the hub still answers the
+  earlier one can therefore get no memory. Local mode keeps no such record and repeats rows in the
+  next turn.
+- On a host that does not run `experimental.chat.messages.transform`, the first
+  conversation request after the start gets no memory, and a title before it
+  gets none either. Later the first request of a turn asks for memory, also when
+  that is a title.
 
 ### OpenCode fleet prefetch bounds
 
@@ -604,11 +647,12 @@ deduped, warning_codes?, procedure_retirement_error?}` — a dedup FOLD is `comm
 only a replay. `warning_codes` names what a committed write did not store
 (`tags_truncated`, `expiry_not_applied`); a `duplicate` does not repeat it. One
 receipt can have both fields. `procedure_retirement_error` means the change committed but an
-installed procedure built on it may still be active; `ops-flush --local`
+installed procedure built on it may still be active. That includes a procedure
+built on a similar memory to which the new row added its tags. `ops-flush --local`
 prints it, and a remote client keeps it in the entry's `receipt` in
 `queue/ops-<principal>.jsonl` (run `store.py procedure reconcile --confirm`
 on the hub). A replay retries a pending retirement and reports the result in the
-same way, so a lost response does not hide it. There are six limits:
+same way, so a lost response does not hide it. There are seven limits:
 
 - A replayed `add` or `capture` reports only when it folded into a memory that
   already had a procedure. One that created its row, or that found identical
@@ -625,6 +669,9 @@ same way, so a lost response does not hide it. There are six limits:
   `capture` can report wrongly or stay silent.
 - A replayed `add` or `capture` that cannot be checked (text that is not valid
   Unicode, or a database error) stays silent.
+- A replay does not check the similar memories that got tags from the first
+  application, because the ledger does not record them. The same is true of a
+  repeated `update --operation-id` and of a repeated `add --capture-op-id`.
 
 To see every outcome, run
 `store.py procedure reconcile --confirm` on the machine that holds the store
@@ -864,6 +911,21 @@ subcommand into four bands — no split-brain local store on a remote box:
   rows, and it does not check access: its caller must check the `namespace` of
   the record. It refuses a store file that is a symbolic link. The contract is
   in `storelib/pure_read.py`.
+  With `ZMEM_MCP_RESIDENT_READER=1`, the hub's `get_memory` keeps one Python
+  child warm for this read (issue #634). The child opens the store for each
+  read and closes it, so it answers from the current state and an idle child
+  blocks no restore or purge. The access check does not change. When the child
+  is absent, still starting, busy or incompatible, when less than 1 s of the
+  caller's deadline remains, or when `store.py get` would first repair the store
+  or the row, the hub runs `store.py get`. A read that
+  the child started and did not finish is an error, and the hub does not repeat
+  it. A warm read writes no store-open event and does none of the store-wide
+  repairs of an ordinary open; the next `store.py` command does them. The limits
+  of the child (idle time, lifetime, reads, memory) apply between reads. When a
+  child hangs before a read starts, a call without `deadline_ms` can take 41 s,
+  not 30 s. `recall`, `search` and `recent` stay on `store.py`, because they
+  count each row that they return. The protocol and the limits are in
+  `skills/memory/scripts/resident_reader.py`.
 - **ALLOW-LOCAL** (verified store-independent or read-only-no-create):
   `failures`, `signals`, `corrections`, `queue-list`, `queue-clear`,
   `queue-add`, `source-exists`, `source-ref-exists`, `ops-append`,
@@ -926,14 +988,25 @@ never swallowed or reported at the wrong granularity.
   `ops-<principal>.refused.jsonl`. The archive omits
   arguments and arbitrary error text. `ZMEM_OPQUEUE_REFUSED_MAX_BYTES`
   falls back to `ZMEM_OPQUEUE_MAX_BYTES` when missing or invalid. No
-  records are automatically evicted. Reaching the cap refuses the prune.
+  records are automatically evicted. Reaching the cap refuses the enqueue that
+  must archive more. Its error names the command that frees the archive: it
+  renames the file to `ops-<principal>.refused.jsonl.<time>-<id>.old` in the
+  same folder. On Windows, when a shell can expand a character of the path,
+  the error gives the two names and no command. The next enqueue starts a new
+  archive. The renamed file keeps every record, but `doctor --fleet` no longer
+  counts them. Delete it after a review. When the new refusals alone are above the cap, the error names a
+  larger value for `ZMEM_OPQUEUE_REFUSED_MAX_BYTES`.
 - **An operation that cannot be sent or stored is refused alone** (issue
   #768). A text with a lone surrogate, or a number that is not finite, has no
   valid JSON form in UTF-8. `ops-enqueue` refuses it (exit 2, nothing queued).
   A remote flush marks such a queued operation `rejected` with
   `invalid_operation` and sends the others. The engine answers `bad_op` for an
   operation ID or a target ID that SQLite cannot store, and applies the rest of
-  the batch.
+  the batch. The hub answers `bad_op` itself when the operation ID, its kind, `depends_on`,
+  the target ID, the namespace or an identity field of a `knowledge_link`
+  (`target`, `key`, `locator`, `expected_row_id`) is not valid UTF-8.
+  The receipt of a bad operation ID has `op_id: null`, and its `detail` gives
+  the position of the operation in the batch.
 - **Doctor reports what it can measure.** `doctor --fleet` warns about
   pending, refused, expired, or unreadable evidence. It also says how many
   expired records the journal limits removed. Live and archived
@@ -941,6 +1014,11 @@ never swallowed or reported at the wrong granularity.
   preview. Oldest age and flush guidance apply to pending operations.
   The `[PENDING]` overlay shows the newest five plus the number hidden.
 - **The local flush preserves completed chunks.** `ops-flush --local`
+  splits the queue at 256 operations and at the 4 MiB input limit of
+  `apply-ops`. An operation that is above that limit alone is refused with
+  `operation_too_large`, and the others are applied (issue #768). An operation
+  whose `id_or_dep` names an operation of an earlier chunk gets `target_missing`,
+  after a split by count or by size. The flush
   marks each chunk's receipts before starting another. It stops at its
   total budget or a failing chunk and returns exit 1 with `ok: false`.
   Earlier receipts stay marked.

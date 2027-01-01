@@ -2861,7 +2861,9 @@ What one purge does:
   `belief_head_source`, `belief_head_evidence`);
 - deletes evidence rows and entity/alias rows the purge orphaned (evidence that
   a surviving memory still cites is kept; a link of an episode alone does not
-  keep it, because the excerpt can quote the purged text);
+  keep it, because the excerpt can quote the purged text). Evidence that only
+  a deleted episode summary cites goes too. A summary that is also a member
+  of its episode is an ordinary memory and is never deleted for another one;
 - **rewrites, deletes, or refuses** derived copies that carry the text:
   consolidation keepers (the `\n\n--- merged from <id> ---\n` block
   is stripped and entities re-linked), belief heads (rebuilt from surviving
@@ -2881,7 +2883,13 @@ What one purge does:
   **byte-verifies** the result: a case-insensitive scan of `store.sqlite` and
   `-wal` must find no copy of the purged content. Exit **5** means the text
   still lives somewhere outside the memory rows (the message names the
-  needle): typically an evidence row no memory references — the rescan that
+  needle). An entity card that cites a purged memory quotes it: the message
+  then says to run `purge --id <card id>` (`entity-card refresh` keeps the old
+  card as history). Name the memory and its card in one command to avoid this.
+  A purge of the card itself searches for the whole card and for the words of
+  its texts and names.
+  Otherwise the place is typically an evidence row no memory
+  references — the rescan that
   owns those is issue #181;
 - scrubs the ids (and any needle-bearing entry) from the `<data>/ops/*.ledger`
   delivery ledgers **and the issue-#252 JSONL segments
@@ -2904,24 +2912,71 @@ What one purge does:
   re-insert them from a peer export (child records referencing a purged id
   are skipped or blanked, never fatal). `purged_at` is the time of the run and
   what the id was: `memory`, `flagged` (a memory of another namespace) or
-  `evidence`. A memory also has a hash of its namespace. The hash is not
+  `evidence`. A memory also has a hash of its namespace, and before it the
+  words `summary` (a derived episode summary) and `verified` or `quoted` (see
+  below). The hash is not
   salted. A person who has the store or a backup can confirm a guessed namespace
   name. The id of deleted evidence does not block a memory with the same id. A
   version before this one writes only the time, and each of its ids blocks both.
   If such a version uses the same store and purges a memory whose id is in the
   list as `evidence`, the entry stays `evidence`, so this version lets an import bring that memory back:
-  purge with this version only;
+  purge with this version only. A `purged_at` value that cannot be read (only
+  a hand edit makes one) still blocks its id, and `purge` prints a WARNING with
+  the number of such rows;
 - if a post-commit compaction, ledger scrub, or snapshot scrub fails, or if
   residue is found, the other cleanup phases still run (every ledger file and
   every snapshot is tried). All failures are printed together and the exit
   code is that of the first one. A later `purge --id` for the deny-listed id
-  repeats the cleanup phases. In snapshots it also covers the older versions
-  that the same run removed, and it compacts a snapshot that an earlier run
-  left without its rows. The retry
-  derives its scrub needles from each surviving snapshot row, so it does not
-  require the original plaintext as a command-line argument. A scrub retry
-  never re-verifies the live store (the purged rows are absent, so no live
-  needles can be derived) and says so instead of claiming a clean verify;
+  repeats the cleanup phases. With `--scrub-backups`, a run reads every
+  backup first. A text that it knows for a purged id is searched for in every
+  backup, also one without the row. A retry also searches the live store and
+  the ledgers with a text that only a backup still holds, with the usual exit
+  codes. Such a text can be an older one. A file that still has the row under
+  the same id with the same content keeps it: that is not residue. Another
+  value of a deleted row, found in a backup, is searched for in the live store
+  too.
+
+  `purged_at` can hold these words:
+  - `verified`: the run had the row in that store or backup and found no
+    residue. `quoted`: the same, but it printed a "still quotes" WARNING.
+    Residue removes the word. A file that fails its integrity check gets none.
+    For the live store, residue in the ledgers removes it too, and so does a
+    search or a word list that failed.
+  - A backup with residue or a warning that never listed the id gets an entry
+    (with `quoted` for a warning). A clean backup without the row is not
+    changed.
+  - `partial` (live store only): a run could not search a backup (locked,
+    unreadable, too old, an alias, gone), or it stopped before it finished
+    them, or a backup was NOT verified for that id. A later run that has the text and
+    searches every backup removes the word.
+
+  A retry that has no text trusts `verified` or `quoted` (and repeats the
+  shared-word WARNING). It does not cover a text that came back after that
+  search. While the live entry says `partial`, no backup record is trusted. A
+  backup without the row is then, as one that lists the id without a word,
+  compacted and reported NOT verified (exit **6**). If the live entry has a
+  word, delete every backup that is named, run the command again (that removes
+  `partial`), and then make a new backup. Without a word no purge command can
+  change the result. A backup that does
+  not list the id, when the live entry is not `partial`, gets a "not searched"
+  WARNING for that id: no stamp says that it was ever searched. This is so after a purge without `--scrub-backups` and
+  after a purge by an older version. A backup with an unrelated old row that
+  shares a word with the text can keep exit 6: delete that backup.
+
+  The live store without a text is not searched again: the retry exits 0 and
+  prints a WARNING (JSON field `retry_ids_without_record`) when the live entry
+  has no word, or repeats the `quoted` WARNING (JSON field
+  `retry_ids_quoted`). A version before this one does not know these words: it
+  reads such an entry as any other and blocks the id.
+
+  A retry removes a derived episode summary that the run removed, and not the
+  older versions of that summary, also when you name its id. An entry without
+  a word (an older version, or residue) does not say if the id was derived: its
+  retry keeps the older versions of a summary, with a WARNING.
+  In backups a retry also covers the older versions that the same run removed.
+  An entry that holds only a time (an older client) or cannot be read belongs
+  to no run: name each such id with `--id`. With `--scrub-backups`, a WARNING
+  names the old entries with the same time;
 - `--scrub-backups --out-dir DIR` applies the same removal inside every
   `store-*.sqlite` **and** `prerestore-*.sqlite` snapshot in DIR, rewriting
   files **in place** (never deleted, truncated, or renamed) and re-verifying
@@ -2955,13 +3010,18 @@ Locking: the full `restore` posture (maintenance → schema → backup →
 consolidate locks, plus a live-writer refusal), so nothing can write between
 the deletes and the byte verification.
 
+A locked or damaged store is exit **4** with one REFUSED line: nothing was
+deleted. So is a store whose `schema_version` this client cannot use. The line
+gives the message of the error. The decode error of SQLite quotes the value, so
+for that one the line does not. A SQLite error after the deletion is exit **6**.
+
 Exit codes: **0** purged, and no residue found (WARNING lines name what is
 still shared with kept text or the schema text, or not checked); **2** bad usage; **3** unknown
 id (named); **4** refused (maintenance/schema/backup/consolidate lock, live
-writer, or a row of another namespace would be deleted or edited); **5** residue remains in the store or ledgers — OR transient
+writer, a locked or damaged store, or a row of another namespace would be deleted or edited); **5** residue remains in the store or ledgers — OR transient
 delivery-ledger lock contention (re-run; the message names which); **6**
-compaction/scrub step failed, a snapshot disappeared, or an installed procedure
-was not retired. The code is that of the first failure, so 6 can hide a later
+compaction/scrub step failed, a snapshot disappeared, a snapshot is NOT
+verified, or an installed procedure was not retired. The code is that of the first failure, so 6 can hide a later
 5: read every FAILED line.
 
 Post-commit cleanup failures leave the deny-list entry in place by design;

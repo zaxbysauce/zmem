@@ -249,6 +249,36 @@ slices. A typed store-lock conflict returns `busy: true`,
 `work_remaining: "unknown"`, and exit status 0; other runtime errors return a
 JSON error envelope and exit status 2.
 
+`store.py reembed --relink` repairs an index that lost the key of a memory
+while the memory still has its vector. It does not load a model. This form
+prints a plan, writes nothing, and leaves out what only `reembed` can repair.
+`store.py reembed --relink --token TOKEN` applies the plan.
+
+- The plan is one JSON object with the store `generation`, the `space`, the
+  `eligible` memories (`id`, `revision` and the SHA-256 of the vector) and the
+  counts in `excluded`: `text_only`, `dimension_mismatch`, `model_mismatch` and
+  `invalid_blob`. Expired memories are eligible, because the index keeps them.
+  Superseded memories are not. `token` is `null` when there is nothing to
+  restore.
+- The token applies exactly that plan. The command first makes and verifies a
+  snapshot in the backup directory (`prerestore-relink-*.sqlite`) and prints its
+  path. Then it adds the missing keys in one transaction. Other writers wait
+  for up to five seconds and then fail as busy, so use a quiet time for a
+  large store. Backup retention does not delete this snapshot, so delete it
+  yourself when you no longer need it. `purge --scrub-backups` includes it.
+- A token works once and only for the same store file. After a later change
+  to a memory, or after a restore, make a new plan. A recall that only updates
+  usage counters does not end the token. If the answer was lost, make a
+  new plan: it shows which keys are still missing. If you copy the old file
+  over the same file without `restore`, the old token is valid again, because
+  the store is then the planned one.
+- To go back, use `restore --from SNAPSHOT --force`. This also removes every
+  write after the snapshot, so save those first.
+- Exit status: 0 for a plan or an applied repair, 1 for a refused token, 2 when
+  the repair cannot run. The store does not change on 1 or 2. In remote mode
+  the command is refused; run it on the hub, with the embedding profile of
+  the hub.
+
 `store.py update` accepts exactly one of `--content TEXT`, `--content -`
 for stdin, and `--content-file FILE`. Use `--source-ref-file FILE` instead
 of `--source-ref TEXT` when passing a reference that contains shell syntax.
@@ -356,6 +386,33 @@ An older store must be upgraded with `store.py init` first. Stop all zmem
 sessions and copy the store file and its `-wal` file before that: every command
 that opens the store for writing upgrades it, `backup` included.
 
+## Knowledge reconcile
+
+`knowledge reconcile` names the state of one published note (local profile
+only). It is a read-only preview without `--confirm`:
+
+`knowledge reconcile --target <target> --key <key> [--namespace <ns>]
+[--confirm <token>] [--json]`
+
+`state` is `current`, `edited`, `absent`, `interrupted`, `retired`, `restored`
+or `unlinked`. The reply also has `note` (the file: `current`, `edited`,
+`absent` or null), `pointer`, `journal`, `action`, `confirm` and
+`next_actions`. It never has note text.
+
+The only action is `restore-pointer`: it brings a retired pointer back. Repeat
+the command with `--confirm` and the token from the preview. A wrong, stale or
+used token gives `"error": "stale_confirmation"`, exit 1, and no change. The
+note file is never changed. If a record fails after the pointer is live, the
+reply has `applied: true` and a `warning`; capture the same text once to complete
+the records. Exit codes: 0 for a preview or a restored pointer,
+1 for a refused token, 2 for a refusal (unknown target, remote profile,
+`ZMEM_CAPTURE=0` with `--confirm`, unavailable store or target).
+
+`knowledge capture` and `knowledge retry` report `pointer.status` `conflict`
+with a `conflict` object and `next_actions` when the current note file was
+edited outside zmem. See
+[the companion guide](../../../docs/KNOWLEDGE-COMPANION.md#notes-that-change-outside-zmem).
+
 ## Knowledge batch read
 
 `knowledge read-many` reads 1 to 32 notes over one read-only store handle:
@@ -373,7 +430,7 @@ other status has a `reason`. `locator` is on `ok` and `digest-mismatch` entries:
 | `ok` | - | Verified body of the current pointer |
 | `stale` | `digest-mismatch` | The file differs from the pointer (`locator` and both digests are given) |
 | `stale` | `pointer-advanced` | The given locator is no longer the current version |
-| `retired` | `pointer-retired` | The pointer was withdrawn |
+| `retired` | `pointer-retired` | `rescan-secrets` withdrew the pointer |
 | `missing` | `no-pointer`, `no-version` | No live pointer, or no file at the pointed version |
 | `unavailable` | `pointer-refused`, `target-error`, `not-utf8`, `read-error`, `store-unavailable`, `store-changed` | This note could not be read or confirmed |
 | `unprocessed` | `byte-ceiling`, `cancelled` | Not delivered; request it again. A `byte-ceiling` note can need a larger `--max-response-bytes` |

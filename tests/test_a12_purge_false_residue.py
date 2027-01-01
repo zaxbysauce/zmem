@@ -655,7 +655,13 @@ def test_backup_that_another_process_deletes():
                         step, leftover, output)
                 assert not gone.exists(), (step, leftover)
                 assert not holds(other, "zebraquux"), (step, leftover)
-                if not leftover:  # it was deleted: the next run passes
+                if not leftover:  # it was deleted
+                    # "partial" stays: a record in another backup can be a
+                    # copy. The way out is to delete the backups it names.
+                    again = box.purge(target, extra=_backups(box))
+                    assert again.returncode == 6, (step, again.stderr)
+                    assert "NOT verified" in again.stderr, (step, again.stderr)
+                    other.unlink()
                     again = box.purge(target, extra=_backups(box))
                     assert again.returncode == 0, (step, again.stderr)
 
@@ -714,7 +720,7 @@ def test_failed_run_does_not_vouch_for_the_next_one():
         box.share_evidence(EVIDENCE, TARGET, target, kept)
         result = box.purge(target)
         assert result.returncode == 5, result.stderr
-        assert "does NOT search the live store" in result.stderr
+        assert "only with a text that a backup still holds" in result.stderr
         assert "Check them yourself" in result.stderr
 
 
@@ -853,7 +859,9 @@ def test_retry_compacts_a_half_scrubbed_backup():
             conn.commit()
         assert holds(snapshot, "zebraquux"), "precondition"
         result = box.purge(target, extra=_backups(box))
-        assert result.returncode == 0, result.stderr
+        # Compacted, but nothing has the text to search the cells for.
+        assert result.returncode == 6, result.stderr
+        assert "NOT verified" in result.stderr, result.stderr
         assert not holds(snapshot, "zebraquux")
 
 

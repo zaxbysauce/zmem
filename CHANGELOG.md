@@ -9,6 +9,27 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Features
 
+- `knowledge capture` and `knowledge retry` report a conflict when a local
+  Markdown note was edited outside zmem. They keep the edited file and do not
+  move the pointer. A repeat without a change writes nothing. The new command
+  `knowledge reconcile` shows if a note is current, edited, absent,
+  interrupted, retired or restored. In the local profile, a repeated capture no
+  longer brings back a pointer that a secret rescan withdrew:
+  `knowledge reconcile --confirm TOKEN` does
+  ([#632](https://github.com/zaxbysauce/zmem/issues/632)).
+
+- The hub can answer `get_memory` from one warm local reader. Set
+  `ZMEM_MCP_RESIDENT_READER=1` to use it. In a Linux test, a repeated read took
+  about 14 ms, and about 800 ms without it. The first read starts the reader and
+  is not faster. Each read opens the store again, so changes, retirements and
+  access rules apply at once. The default is unchanged
+  ([#634](https://github.com/zaxbysauce/zmem/issues/634)).
+
+- `store.py reembed --relink` restores missing vector index keys from the
+  vectors that are already in the store, without a model. It first shows a
+  read-only plan. `--token` then applies exactly that plan, one time, after a
+  verified snapshot ([#633](https://github.com/zaxbysauce/zmem/issues/633)).
+
 - `store.py cutover plan` and `store.py cutover compare` give read-only advice
   before a move to a PostgreSQL hub or after a restore. They list the missing
   steps, the lost or changed records and the reasons that block. They never
@@ -53,6 +74,48 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   contract, and WAL refusal.
 
 ### Fixed
+
+- **OpenCode loads the ZMem plugin, and memory stays for a whole user turn**
+  ([#618](https://github.com/zaxbysauce/zmem/issues/618)). Run `npm ci` in the
+  folder `opencode-plugin`, and add that folder to `plugin` in the OpenCode
+  configuration. Before, OpenCode refused the module. With a hub, the first
+  conversation step of a turn selects memory, and the later steps get the same
+  text. Title and compaction requests no longer use it up. `store.py doctor`
+  and the OpenCode log show the plugin version and the transport. The limits are
+  in `docs/FLEET.md`, "OpenCode memory in a user turn".
+
+- Queued and local writes get stuck less often
+  ([#768](https://github.com/zaxbysauce/zmem/issues/768)):
+  - `ops-flush --local` handles a queue above 4 MiB. Only a write that is
+    too large alone is refused (`operation_too_large`).
+  - When the archive of refused writes is full, the error says how to free it.
+  - The hub refuses an operation with a damaged ID or namespace (`bad_op`).
+  - A write that adds its tags to a similar memory also retires a procedure
+    that was built on that memory.
+
+- **`purge` is safer and claims only what it checked.** A locked or damaged
+  store, or an unusable schema version, is a one-line refusal (exit 4) instead
+  of a traceback. An error after the deletion is exit 6. An unreadable
+  deny-list time still blocks its id and gives a warning. Old-version entries
+  are no longer grouped into one run. Evidence that only a deleted episode
+  summary cites is deleted. A summary that is also a member of its episode is
+  no longer deleted with another member, and a retry no longer deletes older
+  summary versions that the first run kept. With `--scrub-backups`, every text
+  the run knows is searched for in every backup, also in backups without the
+  row, and a retry searches the live store with a text that only a backup still
+  holds. The store remembers that a backup could not be searched, and a retry
+  does not call it clean. Without a text or a record, a backup is "NOT
+  verified" (exit 6); the message says if a new backup helps. If a backup could
+  not be searched, a retry without a text gives exit 6 for the other backups
+  too. If the live store has a record of that purge, delete the backups that are
+  named, run the command again, and then make a new backup; without a record,
+  this does not change the result. A failed search removes an earlier clean
+  record. Purging an
+  entity card also removes copies of parts of it. An entity card or a cut
+  evidence excerpt no longer hides the words of the purged memory (exit 5). A backup
+  that fails its integrity check keeps no record of a clean search. A live
+  retry warns when no clean search is on record
+  ([#771](https://github.com/zaxbysauce/zmem/issues/771)).
 
 - The hub's `recall` and `recall_preview` take `global_limit` (0 to 50). The
   OpenCode plugin sends it, so an explicit recall through a hub keeps to
