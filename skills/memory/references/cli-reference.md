@@ -206,9 +206,12 @@ prints a plan, writes nothing, and leaves out what only `reembed` can repair.
   snapshot in the backup directory (`store-relink-*.sqlite`) and prints its
   path. Then it adds the missing keys in one transaction. Other writers wait
   for up to five seconds and then fail as busy, so use a quiet time for a
-  large store. The normal backup retention can delete the snapshot later.
-- A token works once and only for the unchanged store file. After any later
-  write, or after a restore, make a new plan. If the answer was lost, make a
+  large store. Just before the commit it checks that the snapshot still
+  exists and is unchanged. A backup with retention can still delete it after
+  this check, so do not run one at the same time.
+- A token works once and only for the same store file. After a later change
+  to a memory, or after a restore, make a new plan. A recall that only updates
+  usage counters does not end the token. If the answer was lost, make a
   new plan: it shows which keys are still missing. If you copy the old file
   over the same file without `restore`, the old token is valid again, because
   the store is then the planned one.
