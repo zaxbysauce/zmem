@@ -3210,7 +3210,8 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
         ``limit`` (default: no separate maximum), and linked rows and belief
         heads then come from the other namespaces only. Earlier versions of a
         returned row are not counted. It has no effect in user:global itself,
-        where ``limit`` bounds the rows.
+        where ``limit`` bounds the rows. In a preview it bounds the candidates
+        of all pages together, not each page.
 
         Explicit tool recall bumps the memory's retrieval_count (the
         popularity signal) by design: an operator-initiated read is
@@ -3292,7 +3293,15 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
             args += ["--prompt-timestamp", prompt_ts]
         if caller is not None:
             return await _preview_page(args, options, caller, deadline)
-        return _parse_results(await _run_store_async(args, deadline=deadline, pool="read"))
+        r = await _run_store_async(args, deadline=deadline, pool="read")
+        stderr = r.get("stderr") or ""
+        if ("--unscoped-global-limit" in stderr
+                and "unrecognized arguments" in stderr):
+            return _error(
+                "store.py at ZMEM_HOME predates this server "
+                "(no --unscoped-global-limit support): update the zmem "
+                "checkout ZMEM_HOME points at, or omit global_limit")
+        return _parse_results(r)
 
     _register_preview_transport(recall, "recall_preview")
 

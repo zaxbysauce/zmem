@@ -410,7 +410,8 @@ def _cut_ranked_rows(rows: list,
         elif "unfold_hop" in fields:
             follows = newer.get(str(fields.get("id")))
             keep = follows not in cut if follows else not cut
-            unnamed += not follows and not keep
+            if not follows and not keep:
+                unnamed += 1
         elif fields.get("type") == "belief_head":
             keep = True
         else:

@@ -1764,6 +1764,7 @@ def _recall_one_tier(
     coverage_for_injection: bool = False,
     diagnostics: RecallDiagnostics | None = None,
     prelimit_rejections: dict | None = None,
+    rank_scale: dict[int, float] | None = None,
     _narrow: bool = True,
 ) -> list[tuple[float, dict]]:
     """FTS5 + composite scoring for ONE namespace set (a single recall tier).
@@ -1791,6 +1792,9 @@ def _recall_one_tier(
     ``collect_lanes`` (issue #113): explain-only. When True each scored row
     additionally carries ``_lanes`` (per-lane diagnostic numbers). Default
     False keeps every production envelope free of the extra dict.
+
+    ``rank_scale`` (issue #769): the best |bm25| of each MATCH expression. Two
+    searches of one query that share the dict normalize on one scale.
     """
     narrow = _narrow and os.environ.get("ZMEM_RECALL_NARROW") == "1"
     terms = [t for t in re.split(r"\s+", query.strip()) if t]
@@ -2271,6 +2275,8 @@ def _recall_one_tier(
             ar_ = abs(fr)
             if best_rank is None or ar_ > best_rank:
                 best_rank = ar_
+    if rank_scale is not None and best_rank is not None:
+        best_rank = rank_scale[0] = max(best_rank, rank_scale.get(0, 0.0))
     # BM25 magnitudes depend on the MATCH expression. Compare ranks only
     # within their own executed expression, after removing unscorable rows.
     # Duplicate arrivals participate in each expression that measured them.
@@ -2279,9 +2285,12 @@ def _recall_one_tier(
     expression_rr: dict[str, float] = {}
     if multi_clauses:
         surviving_ids = {row["id"] for row in rows}
-        for measured in expression_ranks:
+        for number, measured in enumerate(expression_ranks, 1):
             best = max((abs(rank) for mid, rank in measured.items()
                         if mid in surviving_ids), default=0.0)
+            if rank_scale is not None:
+                best = rank_scale[number] = max(
+                    best, rank_scale.get(number, 0.0))
             if best:
                 for mid, rank in measured.items():
                     if mid in surviving_ids:
@@ -2791,15 +2800,21 @@ def _rank_with_global_bound(
     fills the rest of ``limit``: the global rows can have crowded those rows
     out of the first list.
     """
+    # Both searches divide BM25 by the best rank of the first one, so that
+    # their scores compare.
+    tier["rank_scale"] = {}
     kept: list[tuple[float, dict]] = []
     if bound > 0:
         ranked = _recall_one_tier(conn, ns_list=None, limit=limit, **tier)
         kept = [pair for pair in ranked if pair[1]["namespace"] in global_ns]
         if len(kept) <= bound:
             return ranked
+    # ``limit`` also sets the candidate windows, so cut only the result.
     others = _recall_one_tier(
-        conn, ns_list=other_ns, limit=limit - bound, **tier)
-    # merge() keeps the order inside each list, which MMR can have changed.
+        conn, ns_list=other_ns, limit=limit, **tier)[:limit - bound]
+    # MMR orders each list, so a list need not be sorted by score. merge()
+    # takes the better of the two heads and keeps the order inside each list;
+    # a sort by score would undo MMR.
     return list(heapq.merge(
         others, kept[:bound], key=lambda pair: pair[0], reverse=True))
 
