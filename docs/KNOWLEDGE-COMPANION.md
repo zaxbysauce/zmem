@@ -221,6 +221,9 @@ decides the mode.
 <interpreter> <store.py> knowledge retry --target <id> --key <key> \
   [--namespace <ns>] [--json]
 
+<interpreter> <store.py> knowledge reconcile --target <id> --key <key> \
+  [--namespace <ns>] [--confirm <token>] [--json]
+
 <interpreter> <store.py> knowledge flush [--json]
 ```
 
@@ -267,7 +270,9 @@ Argument notes:
   corruption (duplicate live verified rows: the JSON envelope carries
   `"ok": false` plus a per-identity, content-free `corruption` entry, and
   no winner is silently picked), or a retry typed refusal (quarantine
-  cause not a stale CAS, or the original stake still stale).
+  cause not a stale CAS, or the original stake still stale), a capture that
+  found an outside edit or a retired pointer, or a refused `reconcile`
+  confirmation (`stale_confirmation`).
 - `2` — a refusal: usage errors, an invalid `knowledge` config object, a
   disabled companion (this refuses `capture` AND `flush`, before any
   store or hub access, preserving pending queue entries), the
@@ -284,7 +289,8 @@ Argument notes:
 
 `queued` and `pending` are **states**, not success. When the distinction
 matters, read `pointer.status` (`created` / `advanced` / `noop` /
-`applied` / `queued` / `pending` / `rejected` / `cas_stale` / `conflict`)
+`applied` / `queued` / `pending` / `rejected` / `cas_stale` / `conflict` /
+`retired`)
 rather than relying on the exit code alone. (An earlier build reported
 `pending`/`queued` captures as exit `0` with top-level `"ok": true`; that
 known discrepancy is fixed — exit `3` is the contract, frozen by tests.)
@@ -365,6 +371,61 @@ quarantine routes through knowledge retry (0 applied / 1 typed
 refusal / 3 remote-pending), and publishing NEW content (different
 digest) records a fresh intent normally. The quarantined history is
 always retained for inspection via `knowledge status`.
+
+## Notes that change outside zmem
+
+This section applies to the local profile. Edit comparison applies to
+`markdown` targets only.
+
+A published note file is never overwritten: the create fails when the file
+exists, on every platform. `capture` also compares three values: the digest of
+the live pointer, the file as it is now, and the new text. It does this before
+the first write and again just before the pointer link. `knowledge retry` does
+the second comparison too.
+
+| File at the live pointer | Result of `capture` |
+|---|---|
+| Unchanged, same text, same pointer row and version as recorded | `noop` with `"unchanged": true`; nothing is written |
+| Unchanged, new text | The new version is published |
+| Edited, and the new text is the edited text | The new version is published |
+| Edited, only line ends differ, new text | The new version is published |
+| Edited in any other way | `pointer.status` is `conflict`, exit 1. The pointer does not move |
+| Absent (deleted or renamed) | The publication continues; `previous_note` is `absent` |
+| Cannot be checked | Refusal, exit 2. It is never reported as absent |
+
+A conflict reply has `conflict` (the locator, the expected and the actual
+digest, and the `pending` version) and `next_actions`. It has no note text.
+`doc_published` tells whether the pending file is already in the vault.
+
+An edit in the short time between the last comparison and the pointer commit
+stays in the file, but that capture does not report it. `knowledge check
+--locator` and the file itself still show it.
+
+`knowledge reconcile` names the state of one note. It writes nothing without
+`--confirm`:
+
+| `state` | Meaning |
+|---|---|
+| `current` | Live pointer, and the file has the recorded bytes |
+| `edited` | Live pointer, other bytes in the file |
+| `absent` | Live pointer, no file. This is not a retirement |
+| `interrupted` | A publication started and did not finish |
+| `retired` | The pointer was withdrawn, for example by `rescan-secrets` |
+| `restored` | Live pointer that was retired before |
+| `unlinked` | No pointer was recorded |
+
+A repeated capture of a retired text does not bring the pointer back. It
+reports `retired` with exit 1, and puts a missing file back. To reverse a
+retirement, run `reconcile`, read the preview, and repeat it with
+`--confirm <token>`. The token is offered only when the original file has the
+recorded bytes and still passes the content screen. It is bound to the store,
+the retired row, the version, the digest and the journal entry. A missing token
+gives a preview; a wrong, stale or used token gives `stale_confirmation` and
+changes nothing. The restored pointer has the version it had before, and the
+note file is not touched. New text for a retired key is published as usual.
+
+`reconcile` refuses the remote profile. `ZMEM_CAPTURE=0` refuses `--confirm`
+and permits the preview.
 
 ## The pointer contract (namespace, payload, CAS)
 
@@ -768,8 +829,9 @@ explicit operator action only:
   them deliberately.
 - orphaned first-create pointer: ruled 2026-11-15 — the orphan is left
   as-is (dead rows never surface in recall); re-linking is an explicit
-  operator action (`knowledge capture` of the same content re-stakes),
-  never automatic.
+  operator action (`knowledge capture` of the same content re-stakes; in
+  the local profile a RETIRED pointer needs `knowledge reconcile`), never
+  automatic.
 - eternal pending entry: ruled 2026-11-15 — the pending queue entry is
   preserved for operator inspection; resolution is an
   explicit operator action (`knowledge flush` against a capable hub, or

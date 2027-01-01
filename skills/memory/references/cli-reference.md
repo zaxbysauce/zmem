@@ -288,6 +288,31 @@ An older store must be upgraded with `store.py init` first. Stop all zmem
 sessions and copy the store file and its `-wal` file before that: every command
 that opens the store for writing upgrades it, `backup` included.
 
+## Knowledge reconcile
+
+`knowledge reconcile` names the state of one published note (local profile
+only). It is a read-only preview without `--confirm`:
+
+`knowledge reconcile --target <target> --key <key> [--namespace <ns>]
+[--confirm <token>] [--json]`
+
+`state` is `current`, `edited`, `absent`, `interrupted`, `retired`, `restored`
+or `unlinked`. The reply also has `note` (the file: `current`, `edited`,
+`absent` or null), `pointer`, `journal`, `action`, `confirm` and
+`next_actions`. It never has note text.
+
+The only action is `restore-pointer`: it brings a retired pointer back. Repeat
+the command with `--confirm` and the token from the preview. A wrong, stale or
+used token gives `"error": "stale_confirmation"`, exit 1, and no change. The
+note file is never changed. Exit codes: 0 for a preview or a restored pointer,
+1 for a refused token, 2 for a refusal (unknown target, remote profile,
+`ZMEM_CAPTURE=0` with `--confirm`, unavailable store or target).
+
+`knowledge capture` and `knowledge retry` report `pointer.status` `conflict`
+with a `conflict` object and `next_actions` when the current note file was
+edited outside zmem. See
+[the companion guide](../../../docs/KNOWLEDGE-COMPANION.md#notes-that-change-outside-zmem).
+
 ## Knowledge batch read
 
 `knowledge read-many` reads 1 to 32 notes over one read-only store handle:

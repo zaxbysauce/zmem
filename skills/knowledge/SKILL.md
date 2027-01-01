@@ -170,6 +170,12 @@ Report against the ACTUAL outcome, by exit code and `pointer.status`:
 - Exit 1 (conflict / stale CAS / check mismatch) and exit 2 (refusal —
   invalid config, screening, unknown target): report the refusal as-is and
   write nothing further.
+- **`conflict` with a `conflict` object** (exit 1): somebody edited the note
+  file outside zmem. Give the user the locator and the `next_actions`. The user
+  chooses which text stays; do not move, edit or merge the file yourself.
+- **`retired`** (exit 1): the pointer was withdrawn. Run `knowledge reconcile`
+  for the preview, and use `--confirm` only when the user asks to bring the
+  note back.
 
 Integrity re-checks later use the same shape:
 
@@ -216,3 +222,8 @@ a stale-CAS quarantined publication by retrying the ORIGINAL stake
 explicit-operator law — no automatic retries). Quarantines from other
 causes (operator pulls, hub rejections) are not retryable: clear them
 deliberately.
+
+`knowledge reconcile --target <id> --key <key> [--namespace <ns>] --json` shows
+whether a note is current, edited, absent, retired, restored or interrupted
+(local profile, read-only without `--confirm`). An absent file is not a
+retirement: do not report it as one.
