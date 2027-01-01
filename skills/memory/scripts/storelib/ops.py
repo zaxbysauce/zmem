@@ -1044,14 +1044,14 @@ def apply_ops(conn: sqlite3.Connection, ops: list[dict[str, Any]],
                 conn.execute(f"RELEASE SAVEPOINT {savepoint}")
                 if receipt["status"] == "committed":
                     # A replay of an add or capture reports from this flag.
-                    changed = (int(bool(receipt.get("deduped")))
-                               if kind in ("add", "capture") else None)
+                    folded = (int(bool(receipt.get("deduped")))
+                              if kind in ("add", "capture") else None)
                     conn.execute(
                         "INSERT INTO applied_ops (op_id, principal, status,"
                         " canonical_id, applied_at, changed)"
                         " VALUES (?, ?, 'committed', ?, ?, ?)",
                         (op_id, principal or "", receipt.get("canonical_id"),
-                         _now(), changed))
+                         _now(), folded))
                     if receipt.get("canonical_id"):
                         canonical[op_id] = receipt["canonical_id"]
                     committed_ids.add(op_id)
