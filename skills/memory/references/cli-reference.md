@@ -192,13 +192,9 @@ slices. A typed store-lock conflict returns `busy: true`,
 JSON error envelope and exit status 2.
 
 `store.py reembed --relink` repairs an index that lost the key of a memory
-while the memory still has its vector. It does not load a model. The plan
-writes nothing and leaves out what only `reembed` can repair:
-
-```sh
-<interpreter> <store.py> reembed --relink
-<interpreter> <store.py> reembed --relink --token TOKEN
-```
+while the memory still has its vector. It does not load a model. This form
+prints a plan, writes nothing, and leaves out what only `reembed` can repair.
+`store.py reembed --relink --token TOKEN` applies the plan.
 
 - The plan is one JSON object with the store `generation`, the `space`, the
   `eligible` memories (`id`, `revision` and the SHA-256 of the vector) and the
@@ -206,7 +202,7 @@ writes nothing and leaves out what only `reembed` can repair:
   `invalid_blob`. Expired memories are eligible, because the index keeps them.
   Superseded memories are not. `token` is `null` when there is nothing to
   restore.
-- The second form applies exactly that plan. It first makes and verifies a
+- The token applies exactly that plan. The command first makes and verifies a
   snapshot in the backup directory (`store-relink-*.sqlite`) and prints its
   path. Then it adds the missing keys in one transaction. Other writers wait
   for up to five seconds and then fail as busy, so use a quiet time for a
