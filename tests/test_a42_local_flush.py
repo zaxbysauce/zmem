@@ -467,6 +467,56 @@ class DependencyTest(LocalFlushBase):
                     self.assertEqual(args[key] == target, kept, args)
                     self.assertNotIn(target, args["reason"])
 
+    def _damage(self, damaged):
+        """Give these queued operations a dependency that no client can write."""
+        path = self.opqueue.queue_path("local", self.env)
+        rows = [json.loads(line) for line in
+                path.read_text(encoding="utf-8").splitlines()]
+        for row in rows:
+            if row["op_id"] in damaged:
+                row["depends_on"] = damaged[row["op_id"]]
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows),
+                        encoding="utf-8")
+
+    def _queue_damaged(self, tag):
+        fact = {"type": "fact", "namespace": "user:global"}
+        damaged = {self._queue("add", {**fact, "content": f"{tag} {word} {word}"}): value
+                   for word, value in (("amber", 5), ("cobalt", ""), ("walnut", ["x"]),
+                                       ("granite", "\ud800"))}
+        child = self._queue("add", {**fact, "content": f"{tag} child of a refusal"},
+                            next(iter(damaged)))
+        good = self._queue("add", {**fact, "content": f"{tag} healthy neighbour"})
+        self._damage(damaged)
+        return damaged, child, good
+
+    def test_a_damaged_dependency_is_refused_alone(self):
+        damaged, child, good = self._queue_damaged("a42 damaged")
+        self.assertEqual(self._flushed(), {
+            **{op_id: ("rejected", "invalid_operation") for op_id in damaged},
+            child: ("blocked", "dependency_not_committed"),
+            good: ("committed", None)})
+        self.assertEqual(self._store_rows("a42 damaged"), 1)
+        self.assertEqual(self._pending_ids(), [])
+
+    def test_a_remote_flush_refuses_a_damaged_dependency_too(self):
+        damaged, child, good = self._queue_damaged("a42 remote")
+        sent = []
+
+        class _AnyHub:
+            def apply_ops(self, ops, principal="", deadline_ms=None):
+                sent.extend(op["op_id"] for op in ops)
+                return {"ok": True, "receipts": [
+                    {"op_id": op["op_id"], "status": "committed"} for op in ops]}
+
+        self.opqueue.flush("local", _AnyHub(), self.env)
+        self.assertEqual(sent, [good])
+        path = self.opqueue.queue_path("local", self.env)
+        self.assertEqual(
+            {e["op_id"]: e["receipt"].get("error")
+             for e in self.opqueue._read_entries(path)},
+            {**dict.fromkeys(damaged, "invalid_operation"),
+             child: "dependency_not_committed", good: None})
+
     def test_an_operation_waits_for_its_dependency(self):
         tag = "a42 depends"
         bad = self._queue("add", {"type": "no-such-type", "content": "x",
@@ -484,6 +534,12 @@ class RemoteSizeTest(LocalFlushBase):
     """Issue #772 item 61: the hub refuses a request above 4 MiB."""
 
     LIMIT = 4 * 1024 * 1024
+
+    def setUp(self):
+        super().setUp()
+        self.applied = set()  # the ledger of the hub
+        self.answers = {}     # op ID -> error that the hub gives
+        self.down_at = None   # number of the request that fails
 
     def _resize(self, op_ids, size, char="x"):
         """Make the queued texts of these operations longer."""
@@ -514,10 +570,19 @@ class RemoteSizeTest(LocalFlushBase):
                 lines = sum(len(json.dumps(op, ensure_ascii=False).encode("utf-8"))
                             + len("\r\n") for op in ops)
                 sent.append([op["op_id"] for op in ops])
-                if max(body, lines) > test.LIMIT:
+                if max(body, lines) > test.LIMIT or len(sent) == test.down_at:
                     return {"ok": False, "reason": "hub-unreachable"}
-                return {"ok": True, "receipts": [
-                    {"op_id": op["op_id"], "status": "committed"} for op in ops]}
+                return {"ok": True, "receipts": [self._apply(op) for op in ops]}
+
+            def _apply(self, op):
+                if op["depends_on"] and op["depends_on"] not in test.applied:
+                    return {"op_id": op["op_id"], "status": "blocked",
+                            "error": "dependency_not_committed"}
+                if op["op_id"] in test.answers:
+                    return {"op_id": op["op_id"], "status": "rejected",
+                            "error": test.answers[op["op_id"]]}
+                test.applied.add(op["op_id"])
+                return {"op_id": op["op_id"], "status": "committed"}
 
         result = self.opqueue.flush("local", _Hub(), self.env)
         return sent, result
@@ -571,12 +636,58 @@ class RemoteSizeTest(LocalFlushBase):
             {"op_id": parent, "status": "committed"},
             {"op_id": child, "status": "rejected",
              "error": "vector_preparation_retry"}], self.env)
+        self.applied.add(parent)
         [other] = self._enqueue(1)
         self._resize([parent, child], 2_500_000)
         sent, result = self._flush()
         # The hub knows the parent from its ledger, so the child goes alone.
         self.assertEqual((result["ok"], sent), (True, [[child, other]]))
         self.assertEqual(self._pending_ids(), [])
+
+    def _large_waiting_pair(self):
+        """A parent that waits for a vector, its child, and another operation.
+        The parent and the child do not fit in one request."""
+        [parent] = self._enqueue(1)
+        child = self.opqueue.enqueue(
+            "local", "update", {"id_or_dep": parent, "content": "a child"},
+            depends_on=parent, env=self.env)["op_id"]
+        [other] = self._enqueue(1)
+        self._resize([parent, child], 2_500_000)
+        self.answers[parent] = "vector_preparation_retry"
+        sent, _ = self._flush()
+        self.assertEqual(sent, [[parent], [child, other]])
+        return parent, child, other
+
+    def test_a_child_waits_when_its_large_parent_waits(self):
+        parent, child, _other = self._large_waiting_pair()
+        # The child goes alone while its parent is pending. Both stay in the
+        # queue, and the other operation is delivered.
+        waiting = [("pending", "vector_preparation_retry"),
+                   ("pending", "dependency_not_committed"), ("committed", None)]
+        self.assertEqual(self._statuses(), waiting)
+        sent, _ = self._flush()
+        self.assertEqual(sent, [[parent], [child]])
+        self.assertEqual(self._statuses(), waiting)
+        self.answers.clear()
+        sent, _ = self._flush()
+        self.assertEqual(sent, [[parent], [child]])
+        self.assertEqual(self._statuses(), [("committed", None)] * 3)
+
+    def test_a_refused_parent_does_not_stall_the_queue(self):
+        parent, child, _other = self._large_waiting_pair()
+        # The hub refuses the parent for good, and is down for the child.
+        self.answers[parent], self.down_at = "namespace_not_allowed", 2
+        sent, _ = self._flush()
+        self.assertEqual(sent, [[parent], [child]])
+        self.assertEqual(self._pending_ids(), [child])
+        [late] = self._enqueue(1)
+        self.down_at = None
+        sent, result = self._flush()
+        self.assertEqual((result["ok"], sent), (True, [[child, late]]))
+        self.assertEqual(self._statuses(), [
+            ("rejected", "namespace_not_allowed"),
+            ("blocked", "dependency_not_committed"),
+            ("committed", None), ("committed", None)])
 
 
 class TwoStoresOneDataFolderTest(LocalFlushBase):

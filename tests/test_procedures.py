@@ -221,6 +221,8 @@ class ProcedureLifecycleTests(unittest.TestCase):
             ZMEM_MODELS_DIR=str(self.root / "no-models"), ZMEM_MODEL_AUTODOWNLOAD="0",
             ZMEM_CAPTURE_MODE="manual", ZMEM_AUTO_REKEY="0", ZMEM_ORGANIZE_IDLE_HOURS="0",
             ZMEM_BACKUP_DIR=str(self.root / "backups"),
+            ZMEM_SKILLS_DIRS=str(self.root / "promoted"),
+            ZMEM_PROMOTION_REVIEW_DIR=str(self.root / "review"),
         )
         subprocess.run(
             [*command, "add", "--content", "Initialize the maintenance test database.",
@@ -297,10 +299,58 @@ class ProcedureLifecycleTests(unittest.TestCase):
         command, env, db, _procedure_id, installed = self._seed_cli_installed_procedure()
         for source in ("success-one", "counterexample"):
             self._leak(db, source)
-        reply, _ = self._rescan(command, env)
+        reply, stderr = self._rescan(command, env)
         self.assertEqual(reply["ids"], ["counterexample", "success-one"])
         self.assertNotIn("procedure_retirement_error", reply)
         self.assertFalse(installed.exists())
+        # The moved copy keeps its text, so the user must know where it is.
+        with closing(sqlite3.connect(db)) as conn:
+            (archive,) = conn.execute(
+                "SELECT retired_path FROM procedure_installation_history").fetchone()
+        self.assertIn(archive, stderr)
+        self.assertIn("can still hold a secret", stderr)
+        self.assertNotIn(archive, self._rescan(command, env)[1])
+
+    def test_rescan_names_promoted_skills_that_it_cannot_move(self) -> None:
+        # ``promote`` writes no manifest, so nothing can move its copies.
+        command, env, db, _procedure_id, _installed = self._seed_cli_installed_procedure()
+        skills = self.root / "promoted"
+        subprocess.run([*command, "promote", "--id", "success-one", "--confirm",
+                        "--install-approved"], env=env, check=True, timeout=120)
+        [outdated] = skills.iterdir()
+
+        def write(name, text):
+            (skills / name).mkdir()
+            (skills / name / "SKILL.md").write_text(text, encoding="utf-8")
+
+        write("zmem-healthy", "- Promoted from zmem lesson `success-two` (x)\n")
+        write("other-skill", "Not from zmem.\n")
+        (skills / "zmem-empty").mkdir()
+        reply, stderr = self._rescan(command, env)
+        self.assertEqual(sorted(reply), ["ids", "mode", "rows_needing_review",
+                                         "rows_scanned"])
+        self.assertNotIn(str(skills), stderr)
+
+        self._leak(db, "success-one")
+        token = "ghp_" + "abcdefghijklmnopqrst" + "uvwxyz0123456789"
+        write("zmem-by-hand", "A skill of the user.\n")
+        write("zmem-" + token, "x" * 200_000)
+        write("zmem-purged", "- Promoted from zmem lesson `not-in-the-store` (x)\n")
+        before = sorted(skills.rglob("*"))
+        # The second run has no row to redact, but the copies are still active.
+        for ids in (["success-one"], []):
+            reply, stderr = self._rescan(command, env)
+            self.assertEqual(reply["ids"], ids)
+            self.assertEqual(reply["promoted_skills_outdated"],
+                             [str(outdated), str(skills / "zmem-purged")])
+            unchecked = reply["promoted_skills_not_checked"]
+            self.assertEqual(len(unchecked), 2, unchecked)
+            self.assertIn(str(skills / "zmem-by-hand"), unchecked)
+            for path in reply["promoted_skills_outdated"] + unchecked:
+                self.assertIn(path, stderr)
+            self.assertNotIn(token, json.dumps(reply) + stderr)
+            self.assertNotIn("zmem-healthy", stderr)
+        self.assertEqual(sorted(skills.rglob("*")), before)
 
     def test_rescan_retires_the_procedure_of_a_neighbour_that_got_tags(self) -> None:
         command, env, db, procedure_id, installed = self._seed_cli_installed_procedure()
