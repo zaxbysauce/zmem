@@ -58,6 +58,7 @@ def test_a_recorded_snapshot_is_searched_when_the_text_is_known():
         assert box.purge(target).returncode == 0
         box.share_evidence(EVIDENCE, TARGET, kept)  # the text comes again
         box.backup("store-2.sqlite")  # copies the record of the clean purge
+        _forget_evidence(box)
         _holds_text(box.purge(target, extra=_scrub(box)), "store-2.sqlite")
         # The record that the search disproved must not clear the next run.
         _unproven(box.purge(target, extra=_scrub(box)), "store-2.sqlite")
@@ -71,6 +72,8 @@ def test_a_backup_from_before_the_row_is_searched():
         _forget_evidence(box)
         target = box.add(TARGET)
         _holds_text(box.purge(target, extra=_scrub(box)), "store-1.sqlite")
+        # The retry has no text: the entry of the first run keeps the fact.
+        _unproven(box.purge(target, extra=_scrub(box)), "store-1.sqlite")
 
 
 def test_a_listed_snapshot_is_searched_after_a_restore():
@@ -175,6 +178,7 @@ def test_a_quoted_record_does_not_clear_a_known_text():
         _is_quoted(box, target)
         box.share_evidence(EVIDENCE, TARGET, kept)  # the text comes again
         box.backup("store-2.sqlite")
+        _forget_evidence(box)
         _holds_text(box.purge(target, extra=_scrub(box)), "store-2.sqlite")
         _unproven(box.purge(target, extra=_scrub(box)), "store-2.sqlite")
 
