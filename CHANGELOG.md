@@ -85,6 +85,17 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   ([#768](https://github.com/zaxbysauce/zmem/issues/768)). When a renewal is sent again,
   it reports a failed procedure retirement again and does not lose it.
 
+- **`purge` and read-only commands handle three rare cases**
+  ([#772](https://github.com/zaxbysauce/zmem/issues/772)):
+  - `purge --scrub-backups` prints a WARNING when the only proof that a backup is
+    clean can be a copy of the record of the store.
+  - If `purge` cannot withdraw an old "clean" record, it leaves the backups as
+    they are, so the next run can still search for the text.
+  - When `purge` finds leftover text of one ID, another ID that was not searched
+    keeps its `partial` mark.
+  - On Windows, a command no longer fails at once when another command is just
+    removing the `-wal` file of the store. It tries again for a moment.
+
 - **OpenCode loads the ZMem plugin, and memory stays for a whole user turn**
   ([#618](https://github.com/zaxbysauce/zmem/issues/618)). Run `npm ci` in the
   folder `opencode-plugin`, and add that folder to `plugin` in the OpenCode
