@@ -641,7 +641,8 @@ def capture(*, target_id: str, logical_key: str, text: str,
             "doc_published": published,
         }
 
-    def _capture_conflict(edit: _OutsideEdit, number: int) -> dict[str, Any]:
+    def _capture_conflict(edit: _OutsideEdit, number: int, *,
+                          existed: bool = False) -> dict[str, Any]:
         latest = journal.entry_for(target_id, logical_key, namespace)
         published = False
         with contextlib.suppress(_TargetError):
@@ -654,7 +655,7 @@ def capture(*, target_id: str, logical_key: str, text: str,
                     "quarantined", document.digest)
                 else "repeat this capture")
         return {
-            **_capture_envelope(number, existed=False, published=published),
+            **_capture_envelope(number, existed=existed, published=published),
             **_edit_conflict(
                 edit, locator=document.locator, digest=document.digest,
                 version=number, then=then,
@@ -900,7 +901,8 @@ def capture(*, target_id: str, logical_key: str, text: str,
             if exc.locator == document.locator:
                 # The pointer already has this text and no retry is needed:
                 # the intent stays, and the same capture resumes it.
-                return _capture_conflict(exc, version)
+                return _capture_conflict(
+                    exc, version, existed=bool(create_result.existed_match))
             # Edited after the first compare.  Like a stale stake: terminal
             # for this attempt, and `knowledge retry` can still land it.
             delivery.set_intent(ref=ref, namespace=namespace, fields={
@@ -915,7 +917,8 @@ def capture(*, target_id: str, logical_key: str, text: str,
                 tracked_journal, target_id=target_id,
                 logical_key=logical_key, namespace=namespace,
                 digest=document.digest)
-            return _capture_conflict(exc, version)
+            return _capture_conflict(
+                exc, version, existed=bool(create_result.existed_match))
         except store_knowledge.KnowledgePointerCasError as exc:
             # Crash-window reconciliation: a stale CAS against a pointer
             # that EXACTLY matches what THIS attempt sent means our link
@@ -2000,14 +2003,19 @@ def reconcile(*, conn, target_id: str, logical_key: str,
               "version": shown.version, "locator": shown.locator,
               "full_sha256": shown.full_sha256, "summary": shown.summary}
 
-    def _record_intent(state: str, row_id: str | None = None) -> None:
-        delivery.set_intent(ref=ref, namespace=namespace, fields={
-            "target": target_id, "key": logical_key, "namespace": namespace,
-            "digest": shown.full_sha256, "locator": shown.locator,
-            "version": shown.version, "expected_row_id": None,
-            "row_id": row_id, "state": state, "op_id": None,
-            "staked": state != "rejected",
-        })
+    def _record_intent(present: dict | None, state: str,
+                       row_id: str | None = None) -> dict | None:
+        # Only over the record this command saw or wrote last: the stake of
+        # another capture must survive, or its resume loses the CAS.
+        return delivery.set_intent(
+            ref=ref, namespace=namespace, present=present, fields={
+                "target": target_id, "key": logical_key,
+                "namespace": namespace,
+                "digest": shown.full_sha256, "locator": shown.locator,
+                "version": shown.version, "expected_row_id": None,
+                "row_id": row_id, "state": state, "op_id": None,
+                "staked": state != "rejected",
+            })
 
     try:
         prepared = store_knowledge.prepare_link_pointer_embedding(
@@ -2015,8 +2023,10 @@ def reconcile(*, conn, target_id: str, logical_key: str,
     except ValueError as exc:
         raise WorkflowError(str(exc)) from exc
     # An unreadable sidecar refuses here, before the first write.  The ACTIVE
-    # entry then keeps every other capture of this note out.
-    delivery.get_intent(ref, namespace=namespace)
+    # entry does not keep a capture of new text out: that one quarantines it
+    # and records its own stake.  So every later write checks whose record is
+    # there, and the pointer CAS lets only one of the two win.
+    intent = delivery.get_intent(ref, namespace=namespace)
     entry = journal.record_retry(
         target_id=target_id, logical_key=logical_key,
         locator=shown.locator, digest=shown.full_sha256,
@@ -2024,8 +2034,13 @@ def reconcile(*, conn, target_id: str, logical_key: str,
         retry_ref=(entry.retry_ref if unfinished
                    else entry.seq if entry else None),
         state="pointer_queued", latest=entry)
-    _record_intent("staked")
     try:
+        staked = _record_intent(intent, "staked")
+        if staked is None:
+            raise WorkflowError(
+                "another capture of this note started during the restore; "
+                "the pointer was not linked: run the preview again")
+        intent = staked
         if _note_state(client, shown)[0] != "current":
             raise WorkflowError(
                 "the note file changed during the restore; the pointer was "
@@ -2037,7 +2052,7 @@ def reconcile(*, conn, target_id: str, logical_key: str,
         _journal_quarantine(journal, target_id=target_id,
                             logical_key=logical_key, namespace=namespace,
                             digest=shown.full_sha256)
-        _record_intent("rejected")
+        _record_intent(intent, "rejected")
         raise WorkflowError(str(exc)) from exc
 
     # The pointer is live from here on: a record that fails is a warning.
@@ -2046,14 +2061,15 @@ def reconcile(*, conn, target_id: str, logical_key: str,
         _journal_mark(journal, target_id=target_id, logical_key=logical_key,
                       state="applied", namespace=namespace,
                       digest=shown.full_sha256)
-        _record_intent("applied", landed["row_id"])
+        _record_intent(intent, "applied", landed["row_id"])
     except (RuntimeError, OSError) as exc:  # LockError has no closer base
         journal_state = None
         extra = {
             "warning": "the pointer is live, but its records are incomplete "
                        "(%s)" % exc.__class__.__name__,
             "next_actions": ["capture the same text once to complete the "
-                             "records"]}
+                             "records; if another capture of this note is "
+                             "unfinished, repeat that one first"]}
     return {**report, "applied": True, "state": "restored",
             "pointer": {**report["pointer"], "live": True,
                         "row_id": landed["row_id"]},
