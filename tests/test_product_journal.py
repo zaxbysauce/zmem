@@ -5,6 +5,8 @@ test_unchanged  a repeated capture is skipped only when file, pointer row,
                 version and digest all still match
 test_retired    absent, retired, interrupted and restored are different
                 states; a retirement is reversed only with a matching token
+test_withdrawn  only a secret rescan withdraws a pointer
+test_restore    a fault at each step of a restore can be repaired
 
 Every case drives the real ``store.py`` command in a subprocess.  A small
 driver can edit the note file, or stop the command, at a named boundary.
@@ -44,25 +46,43 @@ TARGET = "vault"
 NAMESPACE = "user:global"
 DRIVER_STOP = 9
 
-# action: [boundary, "edit", path, text] or [boundary, "stop"]
+# action: [boundary, "edit", path, text], [boundary, "stop"],
+# [boundary, "fail"] or [boundary, "intent", key, text].  "name#2" is the
+# second time that the command reaches the boundary.
 _DRIVER = r'''
-import json, os, runpy, sys
+import json, os, runpy, sqlite3, sys
 from pathlib import Path
 
 scripts, action = sys.argv[1], json.loads(sys.argv[2])
 sys.argv = [os.path.join(scripts, "store.py")] + sys.argv[3:]
 sys.path.insert(0, scripts)
 
-from knowledge import documents
+from knowledge import delivery, documents, journal
 from storelib import knowledge as store_knowledge
+
+seen = {}
 
 
 def reach(boundary):
-    if action[0] != boundary:
+    seen[boundary] = seen.get(boundary, 0) + 1
+    if action[0] not in (boundary, "%s#%d" % (boundary, seen[boundary])):
         return
     action[0] = None
     if action[1] == "stop":
         raise SystemExit(9)
+    if action[1] == "fail":
+        if "intent" in boundary:
+            raise delivery.DeliveryError("injected")
+        if "pointer" in boundary:
+            raise sqlite3.OperationalError("injected")
+        raise journal.JournalError("injected")
+    if action[1] == "intent":
+        from knowledge import workflow
+        note = documents.prepare_document("vault", action[2], action[3])
+        workflow.default_journal().record_intent(
+            target_id="vault", logical_key=action[2], locator=note.locator,
+            digest=note.digest, namespace="user:global")
+        return
     path = Path(action[2])
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(action[3].encode("utf-8"))
@@ -83,6 +103,13 @@ def around(owner, name, before, after):
 around(documents.MarkdownStore, "create", "before-create", "after-create")
 around(os, "link", "before-file-link", "after-file-link")
 around(store_knowledge, "link_pointer", "before-pointer", "after-pointer")
+around(store_knowledge, "prepare_link_pointer_embedding",
+       "before-embedding", "after-embedding")
+around(journal.KnowledgeJournal, "record_retry", "before-entry",
+       "after-entry")
+around(journal.KnowledgeJournal, "mark", "before-mark", "after-mark")
+around(delivery.KnowledgeDelivery, "set_intent", "before-intent",
+       "after-intent")
 runpy.run_path(sys.argv[0], run_name="__main__")
 '''
 
@@ -342,6 +369,25 @@ def _conflict_after(world: _World) -> None:
                      version=1, published=False)
     assert world.records() == before
 
+    # The pointer already has this text: an edit between the create and the
+    # link is a conflict too, with the recorded stake and with a new one.
+    for key in ("same-text", "same-text-resumed"):
+        if key == "same-text":
+            note = world.publish(key, V1)
+            world.path(note).unlink()
+        else:
+            world.capture(key, V1, action=["after-pointer", "stop"])
+        path = world.vault / key / note["locator"].split("/")[-1]
+        reply = world.capture(
+            key, V1, action=["after-create", "edit", str(path), EDIT])
+        _assert_conflict(
+            reply, note={"locator": "%s/%s" % (key, path.name)}, expected=V1,
+            found=EDIT, pending=V1, version=1, published=False)
+        assert path.read_bytes() == EDIT.encode("utf-8")
+        os.replace(path, path.with_name("my-edit.md"))
+        world.publish(key, V1, "noop")
+        assert world.publish(key, V1, "noop").get("unchanged") is True
+
     # Documented window: an edit after the last compare is kept, and a
     # check of that version reports it.
     note = world.publish("window", V1)
@@ -594,6 +640,242 @@ def _remote_refusal(world: _World) -> None:
     assert world.snapshot() == before
 
 
+def _tombstone(world: _World, key: str) -> None:
+    """Withdraw the live row the way an advance or a relink does."""
+    row = world.pointer(key).row_id
+    conn = world._open()
+    try:
+        conn.execute("UPDATE memory SET superseded_at=?, valid_until=?, "
+                     "supersede_reason=? WHERE id=?",
+                     ("2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z",
+                      store_knowledge._SUPERSEDE_REASON_ADVANCE, row))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _orphan_row(world: _World) -> None:
+    """A dead row that no rescan withdrew: a capture links the text again."""
+    world.publish("orphan", V1)
+    _tombstone(world, "orphan")
+    assert world.state("orphan")["state"] == "unlinked"
+    world.publish("orphan", V1)
+    assert world.state("orphan")["state"] == "current"
+
+
+def _moved_rows(world: _World) -> None:
+    """The same for the rows that a namespace move leaves behind."""
+    old, new = "project:alpha-one", "project:beta-two"
+    for text in (V1, V2):
+        reply = world.knowledge("capture", "moved", "--content", text,
+                                "--namespace", old)
+        assert reply.code == 0, (reply.out, reply.err[-1500:])
+    reply = world._run([str(STORE_PY), "rekey-namespace", "--from", old,
+                        "--to", new, "--confirm"])
+    assert reply.code == 0, (reply.out, reply.err[-1500:])
+    report = world.knowledge("reconcile", "moved", "--namespace", old)
+    assert report.body["state"] == "unlinked", report.body
+    reply = world.knowledge("capture", "moved", "--content", V1,
+                            "--namespace", old)
+    assert reply.code == 0, (reply.out, reply.err[-1500:])
+    assert reply.body["pointer"]["status"] == "created", reply.body
+
+
+def _unverified_copy(world: _World) -> None:
+    """A live imported copy does not hide a retirement."""
+    world.publish("copied", V1)
+    row = world.retire("copied")
+    conn = world._open()
+    try:
+        copy = dict(conn.execute("SELECT * FROM memory WHERE id=?",
+                                 (row,)).fetchone())
+        content = json.loads(copy["content"])
+        content["verified"] = False
+        copy.update(id="copied-row", content=json.dumps(content),
+                    superseded_at=None, valid_until="",
+                    supersede_reason=None)
+        conn.execute("INSERT INTO memory (%s) VALUES (%s)" % (
+            ",".join(copy), ",".join("?" * len(copy))), tuple(copy.values()))
+        conn.commit()
+    finally:
+        conn.close()
+    reply = world.capture("copied", V1)
+    assert world.pointer("copied") is None, "the retirement was reversed"
+    assert reply.body["pointer"]["status"] == "retired", reply.body
+    report = world.state("copied")
+    assert report["state"] == "retired"
+    reply = world.knowledge("reconcile", "copied", "--confirm",
+                            report["confirm"])
+    assert reply.code == 0, (reply.out, reply.err[-1500:])
+    assert world.pointer("copied").version == 1
+
+
+def _refused_text(world: _World) -> None:
+    """A note whose TEXT fails the screen today is not brought back."""
+    text = "api_key=abcdEFGH1234 in the text\n"
+    world.publish("refused", V1)
+    row, sha = world.retire("refused"), _sha(text)
+    locator = "refused/%s.md" % "-".join(
+        sha[i:i + 16] for i in range(0, 64, 16))
+    world.vault.joinpath(*locator.split("/")).write_bytes(
+        text.encode("utf-8"))
+    conn = world._open()
+    try:
+        content = json.loads(conn.execute(
+            "SELECT content FROM memory WHERE id=?", (row,)).fetchone()[0])
+        content.update(locator=locator, fullhash=[
+            sha[i:i + 8] for i in range(0, 64, 8)])
+        conn.execute("UPDATE memory SET content=? WHERE id=?",
+                     (json.dumps(content), row))
+        conn.commit()
+    finally:
+        conn.close()
+    reply = world.knowledge("reconcile", "refused")
+    body = reply.body
+    assert (body["state"], body["note"]) == ("retired", "current"), body
+    assert body["confirm"] is None and body["action"] is None, body
+    assert "cannot be brought back" in body["next_actions"][0]
+    reply.hides(text)
+
+
+def _withdrawn_note(world: _World, key: str) -> Path:
+    """A retired V1 whose newest journal entry is a quarantined attempt."""
+    note = world.publish(key, V1)
+    path = world.path(note)
+    assert world.capture(key, V2, action=[
+        "after-create", "edit", str(path), EDIT]).code == 1
+    path.write_bytes(V1.encode("utf-8"))
+    world.retire(key)
+    assert world.journal(key)[-1][1] == "quarantined"
+    return path
+
+
+def _put_back(world: _World) -> None:
+    """The advice for an absent file is true every time."""
+    path = _withdrawn_note(world, "put-back")
+    for _ in range(2):
+        path.unlink()
+        report = world.state("put-back")
+        assert (report["state"], report["note"]) == ("retired", "absent")
+        reply = world.capture("put-back", V1)
+        assert reply.code == 1, (reply.code, reply.out)
+        assert reply.body["pointer"]["status"] == "retired"
+        assert path.read_bytes() == V1.encode("utf-8")
+    assert world.knowledge("reconcile", "put-back", "--confirm",
+                           world.state("put-back")["confirm"]).code == 0
+
+
+def _all_cases(*cases) -> None:
+    """Run every ``(label, call)`` and report all failures together."""
+    failures = []
+    for label, call in cases:
+        try:
+            call()
+        except AssertionError as exc:
+            failures.append("case %s: %.300s" % (label, exc))
+    assert not failures, "\n".join(failures)
+
+
+def test_withdrawn():
+    world = _World()
+    try:
+        _all_cases(*((case.__name__, lambda case=case: case(world))
+                     for case in (_orphan_row, _moved_rows, _unverified_copy,
+                                  _refused_text, _put_back)))
+    finally:
+        world.close()
+
+
+# boundary, action, and whether the pointer is live afterwards
+_RESTORE_FAULTS = (
+    ("before-entry", "stop", False),
+    ("after-entry", "stop", False),
+    ("after-intent#1", "stop", False),
+    ("after-pointer", "stop", True),
+    ("after-mark", "stop", True),
+    ("after-intent#2", "stop", True),
+    ("before-pointer", "fail", False),
+    ("before-mark", "fail", True),
+    ("before-intent#2", "fail", True),
+)
+
+
+def _restore_fault(world: _World, key: str, boundary: str, kind: str,
+                   live: bool) -> None:
+    path = _withdrawn_note(world, key)
+    token = world.state(key)["confirm"]
+    reply = world.knowledge("reconcile", key, "--confirm", token,
+                            action=[boundary, kind])
+    assert (world.pointer(key) is not None) is live, (boundary, kind)
+    if kind == "stop":
+        assert reply.code == DRIVER_STOP, (boundary, reply.code, reply.out)
+    elif live:
+        assert reply.code == 0, (boundary, reply.code, reply.out)
+        assert reply.body["applied"] is True and "warning" in reply.body
+        assert "capture" in reply.body["next_actions"][0]
+    else:
+        assert reply.code == 2, (boundary, reply.code, reply.out)
+        assert reply.body["ok"] is False
+
+    # One more command repairs the records.
+    if not live:
+        token = world.state(key)["confirm"]
+        assert token, "no token for a second attempt"
+        again = world.knowledge("reconcile", key, "--confirm", token)
+        assert again.code == 0, (boundary, again.out, again.err[-1500:])
+    else:
+        world.publish(key, V1, "noop")
+    assert world.journal(key)[-1][1:] == ("applied", _sha(V1)), boundary
+    assert world.publish(key, V1, "noop").get("unchanged") is True, boundary
+    assert world.state(key)["state"] == "restored", boundary
+    assert path.read_bytes() == V1.encode("utf-8")
+
+
+def _late_edit(world: _World) -> None:
+    """The file is edited after the token was checked."""
+    path = _withdrawn_note(world, "late-edit")
+    token = world.state("late-edit")["confirm"]
+    reply = world.knowledge(
+        "reconcile", "late-edit", "--confirm", token,
+        action=["before-embedding", "edit", str(path), EDIT])
+    assert path.read_bytes() == EDIT.encode("utf-8")
+    assert world.pointer("late-edit") is None, "a pointer to an edited file"
+    assert reply.code == 2, (reply.code, reply.out)
+    path.write_bytes(V1.encode("utf-8"))
+    token = world.state("late-edit")["confirm"]
+    assert world.knowledge("reconcile", "late-edit", "--confirm",
+                           token).code == 0
+
+
+def _rival_intent(world: _World) -> None:
+    """Another capture records its intent after the token was checked."""
+    other = "text of another capture\n"
+    _withdrawn_note(world, "rival")
+    token = world.state("rival")["confirm"]
+    reply = world.knowledge(
+        "reconcile", "rival", "--confirm", token,
+        action=["before-entry", "intent", "rival", other])
+    assert world.journal("rival")[-1][1:] == ("doc_pending", _sha(other)), \
+        "the other intent was buried"
+    assert world.pointer("rival") is None and reply.code == 2, reply.out
+    world.publish("rival", other)
+
+
+def test_restore():
+    world = _World()
+    try:
+        _all_cases(
+            *(("%s %s" % (kind, boundary),
+               lambda n=number, b=boundary, k=kind, v=live:
+               _restore_fault(world, "fault-%d" % n, b, k, v))
+              for number, (boundary, kind, live)
+              in enumerate(_RESTORE_FAULTS)),
+            ("late edit", lambda: _late_edit(world)),
+            ("rival intent", lambda: _rival_intent(world)))
+    finally:
+        world.close()
+
+
 def test_retired():
     world = _World()
     try:
@@ -612,7 +894,9 @@ def test_retired():
         assert path.read_bytes() == V1.encode("utf-8")
         assert "reconcile" in reply.body["next_actions"][0]
         # Control: new text for a retired key is an ordinary publication.
-        assert world.publish("silent", V2)["previous_note"] == "retired"
+        # A version number stays bound to one digest.
+        fresh = world.publish("silent", V2)
+        assert fresh["previous_note"] == "retired" and fresh["version"] == 2
 
         _lifecycle_events(world)
         _confirmation(world)
@@ -627,7 +911,8 @@ def test_retired():
 
 if __name__ == "__main__":
     _failed = 0
-    _cases = (test_conflict, test_unchanged, test_retired)
+    _cases = (test_conflict, test_unchanged, test_retired, test_withdrawn,
+              test_restore)
     for _case in _cases:
         try:
             _case()
