@@ -3076,9 +3076,10 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
                        if s.get("status") == "refused"]
             unsearched = unsearched or bool(refused) or any(
                 s["status"] == "gone" for s in snapshots)
-            if not unsearched:
-                # An id that a backup could not answer for stays partial.
-                _set_stamp(STORE_PATH, (set(entries) | set(
+            # An id that a backup could not answer for stays partial. One
+            # without a text is clear when no such backup is left.
+            if not unsearched and bdir.is_dir():
+                _set_stamp(STORE_PATH, (set(entries) | unfinished | set(
                     applied.get("stamped", ()))) - unanswered, partial=False)
             if refused:
                 failures.append((6, "backup scrub refused %d aliased "
@@ -3100,12 +3101,10 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
                 same = "Another run gives the same result" + (
                     " unless a backup that failed above holds the text"
                     if unsearched else "")
-                if no_text and all(live_stamps[m].record
-                                   and m not in unfinished for m in no_text):
-                    way = (". %s. Check each file. To end this, delete that "
-                           "backup if you do not need it, and make a new one: "
-                           "a new backup copies the record of the live store"
-                           % same)
+                if no_text and all(live_stamps[m].record for m in no_text):
+                    way = (". %s. Check each file. To end this, delete every "
+                           "backup named here if you do not need it, run this "
+                           "command again, and then make a new one" % same)
                 else:
                     way = (", and no purge command can change this. %s. A new "
                            "backup copies the deny-list and can get it too, "

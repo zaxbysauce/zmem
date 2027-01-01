@@ -2951,8 +2951,9 @@ What one purge does:
   search. While the live entry says `partial`, no backup record is trusted. A
   backup without the row is then, as one that lists the id without a word,
   compacted and reported NOT verified (exit **6**). If the live entry has a
-  word and is not `partial`, deleting that backup and making a new one ends
-  this. Otherwise no purge command can change the result. A backup that does
+  word, delete every backup that is named, run the command again (that removes
+  `partial`), and then make a new backup. Without a word no purge command can
+  change the result. A backup that does
   not list the id, when the live entry is not `partial`, gets a "not searched"
   WARNING for that id: no stamp says that it was ever searched. This is so after a purge without `--scrub-backups` and
   after a purge by an older version. A backup with an unrelated old row that
