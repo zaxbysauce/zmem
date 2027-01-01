@@ -130,29 +130,25 @@ def test_second_run_leaves_a_row_that_only_a_backup_has():
             assert _rows(box, snapshot) == saved
 
 
-def test_old_deny_list_does_not_name_a_foreign_row_of_a_backup():
-    """An older client did not record that the id was an evidence id, and the
-    backup is older than the named row. The older version of the row of B is
-    refused with it, and an unrelated row of B does not help."""
+def test_old_deny_list_does_not_widen_to_a_row_of_a_backup():
+    """An older client wrote only the time, so it does not say that two ids are
+    of one run (issue #771). A retry takes the named ids, and names the rest."""
     with purge_store() as box:
-        older, victim, snapshot, unrelated = _namesake(box)
+        older, victim, snapshot, _ = _namesake(box)
         assert box.purge(CRAFTED).returncode == 0
         _forget_kinds(box)
         box.sql("DELETE FROM memory WHERE id IN (?, ?)", (older, victim))
-        before = _state(box)
-        for ids in ((CRAFTED,), (CRAFTED, unrelated)):
-            result = box.purge(*ids, extra=["--json", *_scrub(box)])
-            _refused(box, before, result, (older, victim, snapshot.name),
-                     (B,))
-            assert sorted(_listed(result)) == sorted(
-                (mid, B, "deletion", snapshot.name)
-                for mid in (older, victim))
-        result = box.purge(CRAFTED, extra=[FLAG, *_scrub(box)])
+        held = box.ids(snapshot)
+        result = box.purge(CRAFTED, extra=_scrub(box))
+        assert result.returncode == 0, result.stderr
+        assert victim in result.stderr and "WARNING" in result.stderr
+        assert box.ids(snapshot) == held - {CRAFTED}
+        result = box.purge(CRAFTED, victim, extra=_scrub(box))
         assert result.returncode == 0, result.stderr
         assert not box.ids(snapshot) & {older, victim}
 
 
-def test_old_deny_list_still_names_the_rows_of_its_own_namespace():
+def test_old_deny_list_takes_the_ids_that_are_named():
     """The backup has both rows, but not the link between them."""
     with purge_store() as box:
         first = box.add("quibbleflux wording of the old version", ns=A)
@@ -162,6 +158,10 @@ def test_old_deny_list_still_names_the_rows_of_its_own_namespace():
         assert box.purge(second).returncode == 0
         _forget_kinds(box)
         result = box.purge(second, extra=_scrub(box))
+        assert result.returncode == 0, result.stderr
+        assert box.ids(snapshot) == {first}
+        assert first in result.stderr and "WARNING" in result.stderr
+        result = box.purge(second, first, extra=_scrub(box))
         assert result.returncode == 0, result.stderr
         assert box.ids(snapshot) == set()
 

@@ -22,6 +22,7 @@ from collections.abc import Iterator
 from datetime import datetime, timezone
 from importlib.util import find_spec
 from pathlib import Path
+from typing import NamedTuple
 
 import schema_meta  # single authority for ENTITY_KINDS (issue #356)
 
@@ -3195,14 +3196,76 @@ _BELIEF_SCHEMA_DDL = (
 # purged id cannot be re-inserted from a peer export.
 #
 # ``purged_at`` is the time of the run, then what the id was, and for a memory a
-# hash of its namespace (issue #710). They are not columns of their own, because
+# hash of its namespace (issue #710). Before the hash, a memory can have
+# "summary" (a derived episode summary) and "verified" or "quoted" (this file was
+# searched for the text of the run and held no residue; with "quoted", kept rows
+# shared words with it). They are not columns of their own, because
 # purge never migrates a backup. An older client writes only the time, so its
 # evidence ids look like memory ids. It also leaves an entry that is there: if
 # it purges a memory whose id is listed as evidence, the entry stays evidence
 # and does not block an import of that memory.
+#
+# Every reader goes through ``read_purged``: a value that no version writes
+# still blocks its id, and only an entry with a kind belongs to a run.
 PURGED_MEMORY = " memory"
 PURGED_FLAGGED = " flagged"  # a memory that only --allow-cross-namespace let go
 PURGED_EVIDENCE = " evidence"
+PURGED_SUMMARY = " summary"
+# The record of a search, at most one. VERIFIED: no residue. QUOTED: no
+# residue, but kept rows shared words. It is its own word, so that a reader
+# that only knows VERIFIED does not read a clean record.
+PURGED_VERIFIED = " verified"
+PURGED_QUOTED = " quoted"
+# Only in the live store: a run with --scrub-backups could not search a backup.
+PURGED_PARTIAL = " partial"
+_PURGED_STAMP_RE = re.compile(
+    r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ)"
+    r"(?:( evidence)|( memory| flagged)( summary)?( verified| quoted)?( partial)? ([0-9a-f]{16}))?")
+
+
+class PurgedStamp(NamedTuple):
+    """A ``purged_at`` value. Each field is "" when the value does not say."""
+
+    time: str = ""  # "" also means that the value cannot be read
+    kind: str = ""  # PURGED_MEMORY, PURGED_FLAGGED or PURGED_EVIDENCE
+    key: str = ""  # the hash of the namespace
+    summary: bool = False
+    record: str = ""  # PURGED_VERIFIED or PURGED_QUOTED
+    partial: bool = False
+
+
+def format_purged_at(stamp: PurgedStamp) -> str:
+    """The text that ``parse_purged_at`` reads back as ``stamp``."""
+    return "".join((
+        stamp.time, stamp.kind,
+        PURGED_SUMMARY if stamp.summary else "",
+        stamp.record,
+        PURGED_PARTIAL if stamp.partial else "",
+        " " + stamp.key if stamp.key else ""))
+
+
+def parse_purged_at(value: object) -> PurgedStamp:
+    """Total: anything that purge did not write reads as an empty stamp."""
+    if isinstance(value, bytes):
+        value = value.decode("utf-8", "replace")
+    found = isinstance(value, str) and _PURGED_STAMP_RE.fullmatch(value)
+    if not found:
+        return PurgedStamp()
+    time_, evidence, memory, summary, record, partial, key = found.groups()
+    return PurgedStamp(time_, evidence or memory or "", key or "",
+                       bool(summary), record or "", bool(partial))
+
+
+def read_purged(conn: sqlite3.Connection, where: str = "",
+                params: tuple = ()) -> dict[str, PurgedStamp]:
+    """The deny-list entries by id. TEXT is read as bytes, because sqlite3
+    raises on a TEXT value that is not UTF-8. A value of another type was not
+    written by purge and reads as NULL."""
+    return {mid: parse_purged_at(value) for mid, value in conn.execute(
+        "SELECT id, CASE typeof(purged_at) WHEN 'text' THEN "
+        "CAST(purged_at AS BLOB) END FROM purged_id " + where, params)}
+
+
 _PURGE_SCHEMA_DDL = (
     """
     CREATE TABLE IF NOT EXISTS purged_id (
