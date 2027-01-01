@@ -237,8 +237,13 @@ def _same_run_ids(conn: sqlite3.Connection, retry_ids: list[str],
         if mid not in named:
             found.append(mid)
             derived[mid] = stamp.summary or None
+        elif stamp.summary:
+            derived[mid] = True
         else:
-            derived[mid] = stamp.summary
+            # Only an entry with a record or "partial" is sure to be of a
+            # version that writes the word.
+            derived[mid] = (False if stamp.record or stamp.partial
+                            else "old")
     for rid in retry_ids:
         if not stamps[rid].kind:
             derived[rid] = "old"
@@ -666,6 +671,7 @@ def _scrub_reservation_receipts(conn, deleted_ids, needles):
 def _apply_purge_transaction(conn: sqlite3.Connection,
                              res: dict[str, Any],
                              allow_cross_namespace: bool = False,
+                             unsearched_backups: bool = False,
                              ) -> dict[str, Any]:
     """Apply one purge. Caller holds the maintenance ladder (live store) or
     an exclusively-opened snapshot. Raises on refusal; rolls back on error.
@@ -871,7 +877,8 @@ def _apply_purge_transaction(conn: sqlite3.Connection,
                 conn.execute(
                     "INSERT OR REPLACE INTO purged_id (id, purged_at) "
                     "VALUES (?, ?)", (pid, format_purged_at(PurgedStamp(
-                        stamp, kind, key, pid in summaries))))
+                        stamp, kind, key, pid in summaries,
+                        partial=unsearched_backups))))
             for ev in deleted_evidence:
                 conn.execute(
                     "INSERT OR IGNORE INTO purged_id (id, purged_at) "
@@ -891,6 +898,7 @@ def _apply_purge_transaction(conn: sqlite3.Connection,
         "summary_rows": summary_rows,
         "successor_updates": res["successor_updates"],
         "deleted_evidence": deleted_evidence,
+        "stamped": list(keys),
         "gone_entities": gone_entities,
         "meta_scrubs": meta_scrubs,
     }
@@ -2405,7 +2413,7 @@ def _scrub_snapshot(path: Path, chain: list[str],
                           "search for %s%s" % (_capped(unproven), remarks)}
     if res["kept_history"]:
         remarks += ("; WARNING: older versions of %s stay in this backup, "
-                    "because its old deny-list entry does not say if it was a "
+                    "because its deny-list entry does not say if it was a "
                     "derived summary. Delete this backup if they hold the text"
                     % _capped(res["kept_history"]))
     if applied is None and not known:
@@ -2780,8 +2788,11 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
                       % _describe_foreign(foreign_in_backups), file=sys.stderr)
             if res["chain"]:
                 try:
+                    # With backups to scrub, the entries say "partial"
+                    # from the commit until every backup was searched.
                     applied = _apply_purge_transaction(
-                        conn, res, allow_cross_namespace)
+                        conn, res, allow_cross_namespace,
+                        unsearched_backups=bdir is not None)
                 except _CrossNamespace as e:
                     # Another process moved a row after the check.
                     return _refuse_foreign(
@@ -2995,9 +3006,9 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
                        if mid in texts
                        and stamp.kind in (PURGED_MEMORY, PURGED_FLAGGED)}
             unfinished = frozenset(
-                mid for mid in snapshot_targets
+                mid for mid in retry_run_ids
                 if live_stamps.get(mid, PurgedStamp()).partial)
-            # Before the loop, so that a run that dies leaves the fact too.
+            # A retry that found a text: a run that dies leaves the fact.
             _set_stamp(STORE_PATH, set(entries), partial=True)
             for snap in found_snapshots:
                 # Issue #711: one bad snapshot must not leave the text in
@@ -3035,7 +3046,8 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
             unsearched = unsearched or bool(refused) or any(
                 s["status"] == "gone" for s in snapshots)
             if not unsearched:
-                _set_stamp(STORE_PATH, set(entries), partial=False)
+                _set_stamp(STORE_PATH, set(entries) | set(
+                    applied.get("stamped", ())), partial=False)
             if refused:
                 failures.append((6, "backup scrub refused %d aliased "
                                  "snapshot(s) - an alias in the backup tree "
@@ -3057,17 +3069,17 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
                     " unless a backup that failed above holds the text"
                     if unsearched else "")
                 if no_text and all(live_stamps[m].record for m in no_text):
-                    way = ("%s. Check each file. To end this, delete that "
+                    way = (". %s. Check each file. To end this, delete that "
                            "backup if you do not need it, and make a new one: "
                            "a new backup copies the record of the live store"
                            % same)
                 else:
-                    way = ("and no purge command can change this. %s. A new "
+                    way = (", and no purge command can change this. %s. A new "
                            "backup copies the deny-list and can get it too, "
                            "and deleting a backup does not change that. Check "
                            "each file yourself" % same)
                 failures.append((6, _NOT_VERIFIED + "%s. Nothing here has "
-                                 "the text to search for. %s" % (
+                                 "the text to search for%s" % (
                                      _capped(unproven), way)))
             # Recheck because a different store may share this backup dir.
             artifact_status = _check_restore_artifacts(

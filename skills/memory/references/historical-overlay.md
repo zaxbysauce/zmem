@@ -2939,7 +2939,8 @@ What one purge does:
     (with `quoted` for a warning). A clean backup without the row is not
     changed.
   - `partial` (live store only): a run could not search a backup (locked,
-    unreadable, too old, an alias, gone). A later run that has the text and
+    unreadable, too old, an alias, gone), or it stopped before it finished
+    them. A later run that has the text and
     searches every backup removes the word.
 
   A retry that has no text trusts `verified` or `quoted` (and repeats the
@@ -2961,8 +2962,9 @@ What one purge does:
   reads such an entry as any other and blocks the id.
 
   A retry removes a derived episode summary that the run removed, and not the
-  older versions of that summary, also when you name its id. An old entry that
-  does not say what the id was keeps the versions of a summary, with a WARNING.
+  older versions of that summary, also when you name its id. An entry without
+  a word (an older version, or residue) does not say if the id was derived: its
+  retry keeps the older versions of a summary, with a WARNING.
   In backups a retry also covers the older versions that the same run removed.
   An entry that holds only a time (an older client) or cannot be read belongs
   to no run: name each such id with `--id`. With `--scrub-backups`, a WARNING

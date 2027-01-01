@@ -95,6 +95,22 @@ def test_a_backup_that_no_run_could_search_is_named():
         assert "not searched" in result.stdout, result.stdout
 
 
+def test_a_run_that_stops_before_the_backups_leaves_the_fact():
+    with purge_store() as box:
+        _excerpt_only_backup(box, "store-1.sqlite")
+        target = box.add(TARGET)
+        first = box.purge_with_fault(
+            "real = purge._set_stamp\n"
+            "def stop(*a, **k):\n"
+            "    if k.get('partial'):\n"
+            "        raise RuntimeError('stopped')\n"
+            "    return real(*a, **k)\n"
+            "purge._set_stamp = stop", target,
+            options=", scrub_backups=True")
+        assert first.returncode == 6, (first.returncode, first.stderr)
+        _unproven(box.purge(target, extra=_scrub(box)), "store-1.sqlite")
+
+
 # -- N2: a text from a backup is searched for in the live store -------------
 
 def test_a_retry_searches_the_live_store_with_a_backup_text():
@@ -110,6 +126,7 @@ def test_a_retry_searches_the_live_store_with_a_backup_text():
         assert result.returncode == 5, (result.returncode, result.stdout,
                                         result.stderr)
         assert "store.sqlite still holds" in result.stderr, result.stderr
+        assert "no copy found" not in result.stdout, result.stdout
 
 
 def test_a_retry_with_a_text_does_not_say_that_none_can_be_derived():
@@ -255,6 +272,20 @@ def test_a_summary_named_in_both_runs_loses_its_older_versions():
         _clean(box.purge(member, summary))
         _clean(box.purge(member, summary, extra=_scrub(box)))
         assert earlier not in box.ids(snapshot)
+
+
+def test_an_entry_of_the_released_form_keeps_the_versions():
+    """``<time> memory <hash>``: it cannot say that the id was derived."""
+    with purge_store() as box:
+        member, earlier, summary = _summary_with_history(box)
+        snapshot = box.backup("store-1.sqlite")
+        _clean(box.purge(member))
+        box.sql("UPDATE purged_id SET purged_at=replace(replace(purged_at, "
+                "' summary', ''), ' verified', '') WHERE id=?", (summary,))
+        result = box.purge(summary, extra=_scrub(box))
+        _clean(result)
+        assert earlier in box.ids(snapshot)
+        assert "older versions" in result.stdout, result.stdout
 
 
 def test_an_old_entry_of_a_summary_keeps_its_versions_and_says_so():
