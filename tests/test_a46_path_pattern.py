@@ -535,9 +535,11 @@ def test_row_of_the_recent_lane():
     box = Box()
     sure = ("--confidence", "0.95")  # The recent lane has a floor.
     rule, plain = box.add(RULE, FOLDER, *sure), box.add(FIVE[0], None, *sure)
-    envelope = _deliver(box, query="")
+    # Otherwise the name of the edited file becomes the query.
+    with mock.patch.dict(os.environ, ZMEM_QUERY_CONTEXT="0"):
+        envelope = _deliver(box, query="")
     text = envelope["rendered"]
-    assert envelope["reason"] == "injected", envelope
+    assert envelope["reason"] == "injected" and "Recent memories" in text, envelope
     assert -1 < text.find(rule) < text.find(plain), text
     uses = "SELECT id, surfaced_count FROM memory"
     assert dict(box.sql(uses)) == {rule: 1, plain: 1}, box.sql(uses)
