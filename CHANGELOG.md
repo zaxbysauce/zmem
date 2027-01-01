@@ -13,9 +13,10 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   Markdown note was edited outside zmem. They keep the edited file and do not
   move the pointer. A repeat without a change writes nothing. The new command
   `knowledge reconcile` shows if a note is current, edited, absent,
-  interrupted, retired or restored. A repeated capture no longer brings back a
-  retired pointer in the local profile: `knowledge reconcile --confirm TOKEN`
-  does ([#632](https://github.com/zaxbysauce/zmem/issues/632)).
+  interrupted, retired or restored. In the local profile, a repeated capture no
+  longer brings back a pointer that a secret rescan withdrew:
+  `knowledge reconcile --confirm TOKEN` does
+  ([#632](https://github.com/zaxbysauce/zmem/issues/632)).
 
 - `store.py reembed --relink` restores missing vector index keys from the
   vectors that are already in the store, without a model. It first shows a
