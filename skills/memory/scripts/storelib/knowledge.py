@@ -589,22 +589,20 @@ def last_withdrawn_pointer(
 ) -> KnowledgePointer | None:
     """The newest tombstoned pointer this handler had verified, or None.
 
-    A summary that no longer passes the screen (the usual cause of a secret
-    rescan quarantine) is replaced by the fixed default, never returned."""
+    Its summary is always the fixed default: a secret rescan withdraws a
+    pointer because of its payload, so the old summary is not trusted."""
     source_ref = make_source_ref(target, key)
     for row in conn.execute(
             "SELECT id, content FROM memory WHERE namespace=? AND "
             "source_ref=? AND superseded_at IS NOT NULL "
             "ORDER BY superseded_at DESC, rowid DESC",
             (namespace, source_ref)):
-        fields = parse_payload(row["content"])
-        if fields is None:
-            try:
-                payload = json.loads(row["content"])
-                payload["summary"] = f"knowledge note {key}"
-            except (TypeError, ValueError):
-                continue
-            fields = parse_payload(json.dumps(payload))
+        try:
+            payload = json.loads(row["content"])
+            payload["summary"] = f"knowledge note {key}"
+        except (TypeError, ValueError):
+            continue
+        fields = parse_payload(json.dumps(payload))
         if (fields is not None and fields["verified"]
                 and fields["logical_id"] == source_ref):
             return KnowledgePointer(

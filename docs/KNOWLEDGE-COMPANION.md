@@ -421,8 +421,9 @@ retirement, run `reconcile`, read the preview, and repeat it with
 recorded bytes and still passes the content screen. It is bound to the store,
 the retired row, the version, the digest and the journal entry. A missing token
 gives a preview; a wrong, stale or used token gives `stale_confirmation` and
-changes nothing. The restored pointer has the version it had before, and the
-note file is not touched. New text for a retired key is published as usual.
+changes nothing. The restored pointer has the version it had before and the
+default summary, because a rescan retires a pointer for its summary. The note
+file is not touched. New text for a retired key is published as usual.
 
 `reconcile` refuses the remote profile. `ZMEM_CAPTURE=0` refuses `--confirm`
 and permits the preview.
@@ -829,9 +830,8 @@ explicit operator action only:
   them deliberately.
 - orphaned first-create pointer: ruled 2026-11-15 — the orphan is left
   as-is (dead rows never surface in recall); re-linking is an explicit
-  operator action (`knowledge capture` of the same content re-stakes; in
-  the local profile a RETIRED pointer needs `knowledge reconcile`), never
-  automatic.
+  operator action (`knowledge capture` of the same content re-stakes),
+  never automatic.
 - eternal pending entry: ruled 2026-11-15 — the pending queue entry is
   preserved for operator inspection; resolution is an
   explicit operator action (`knowledge flush` against a capable hub, or
@@ -839,6 +839,10 @@ explicit operator action only:
 
 No automatic remediation, remap, or tombstone of stranded pointers
 ships: a completed namespace move never silently rewrites them.
+
+Later change (#632, not part of the ruling): in the local profile, a repeated
+capture does not re-link a pointer that was retired. Use `knowledge reconcile`
+([Notes that change outside zmem](#notes-that-change-outside-zmem)).
 
 ## The server-side publication contract (kb-http targets)
 
