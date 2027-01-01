@@ -149,6 +149,10 @@ project-scoped pointer is found):
   --namespace "<namespace>" --json
 ```
 
+To read several published notes, use one `knowledge read-many --note
+<target-id>:<key> --note ... --namespace "<namespace>"` call (local profile).
+Use a body only from an entry with status `ok`.
+
 Report against the ACTUAL outcome, by exit code and `pointer.status`:
 
 - **Verified note, pointer landed** (exit 0, status `created`/`advanced`/
