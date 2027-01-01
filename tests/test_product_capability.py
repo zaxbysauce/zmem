@@ -27,7 +27,7 @@ MCP_AVAILABLE = importlib.util.find_spec("mcp") is not None
 
 
 class _Postgres:
-    schema_version = 20
+    schema_version = 21
 
 
 class _PostgresWriter:
