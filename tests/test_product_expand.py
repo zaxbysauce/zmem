@@ -111,7 +111,7 @@ class Store:
 
     def recall(self, query, *argv, expand=True, **options):
         done = self.run("recall", "--query", query, "--namespace", HERE, "--json",
-                        "--no-hybrid", "--no-bump", *argv,
+                        "--no-hybrid", "--no-mmr", "--no-bump", *argv,
                         *(["--expand"] if expand else []), **options)
         return json.loads(done.stdout)
 
@@ -175,7 +175,8 @@ def test_literal():
                               confidence=0.3)
         for number, text in enumerate((
                 "RFC-4180 covers the merge queue", "Port 418 serves the merge queue",
-                "XRFC-418 covers the merge queue", "The merge queue has no number"), 3):
+                "XRFC-418 covers the merge queue", "The merge queue has no number",
+                "RFC-418-B covers the merge queue"), 3):
             store.memory(number, text, confidence=0.5)
         query = "RFC-418 landing train"
         assert wanted not in _ids(store.recall(query, "--limit", "1", expand=False))
