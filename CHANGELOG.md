@@ -52,7 +52,8 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   OpenCode plugin sends it, so an explicit recall through a hub keeps to
   `globalLimit` and fills the free places with project memories. Before, the
   plugin cut a finished answer and could lose a project memory. With an older
-  hub the plugin still cuts the answer, and the message gives the number. A
+  hub the plugin still cuts the answer and gives the count in
+  `global_rows_removed`. A
   memory that a belief head replaces in an answer no longer counts as used
   ([#769](https://github.com/zaxbysauce/zmem/issues/769)).
 
