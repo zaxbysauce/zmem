@@ -1578,7 +1578,7 @@ class _ResidentReader:
     def prepare(self, launch: tuple) -> None:
         """Start a worker for a later read, if there is none."""
         script, env, limits = launch
-        if not self._lock.acquire(blocking=False):
+        if self._child or not self._lock.acquire(timeout=_RESIDENT_BUSY_S):
             return
         try:
             if (self._child or time.monotonic() < self._paused_until
@@ -1620,9 +1620,10 @@ class _ResidentReader:
                 else:
                     self._fail()
         child.wait()
-        with self._lock:
-            if self._child is child:
-                self._drop()
+        if self._child is child:  # else a read released it, and may start another
+            with self._lock:
+                if self._child is child:
+                    self._drop()
 
     def _fail(self) -> None:
         """End a worker that did not start, and start no other for a time."""

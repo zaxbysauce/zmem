@@ -717,8 +717,11 @@ def _check_deadline(hub):
         result = _ask(hub, children, deadline_ms=6000)
         assert result.get("content") == "from the worker", result
 
-    with _worker(hub, "say(n=n, started=True)\nuntil('never')"):
+    with _worker(hub, "say(n=n, started=True)\n"
+                      "if (here / 'hang').exists():\n    until('never')\n"
+                      "say(n=n, record=row, last=False)") as folder:
         children = _first(hub, "x")
+        (folder / "hang").touch()
         cold = len(children.started)
         late = _ask(hub, children, deadline_ms=2000)
         assert late["error"] == "deadline_exceeded", late
