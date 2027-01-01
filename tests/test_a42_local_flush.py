@@ -450,6 +450,11 @@ class DependencyTest(LocalFlushBase):
         # A later flush finds the operation too.
         last = self._queue("invalidate", {"id_or_dep": new, "reason": "wrong"}, new)
         self.assertEqual(self._flushed(), {last: ("committed", None)})
+        # A delivered operation stays in the queue file, so its ID is known.
+        other = self._queue("add", {**fact, "content": f"{tag} third walnut"})
+        self._flushed()
+        only_target = self._queue("supersede", {"id_or_dep": other, "reason": "old"})
+        self.assertEqual(self._flushed(), {only_target: ("committed", None)})
         self.assertEqual(self._pending_ids(), [])
 
     def test_only_a_known_operation_id_stays_in_the_queue(self):
@@ -480,12 +485,12 @@ class DependencyTest(LocalFlushBase):
 
     def _queue_damaged(self, tag):
         fact = {"type": "fact", "namespace": "user:global"}
-        damaged = {self._queue("add", {**fact, "content": f"{tag} {word} {word}"}): value
+        damaged = {self._queue("add", {**fact, "content": f"{tag} backlog probe {word}"}): value
                    for word, value in (("amber", 5), ("cobalt", ""), ("walnut", ["x"]),
                                        ("granite", "\ud800"))}
-        child = self._queue("add", {**fact, "content": f"{tag} child of a refusal"},
+        child = self._queue("add", {**fact, "content": f"{tag} backlog probe of a child"},
                             next(iter(damaged)))
-        good = self._queue("add", {**fact, "content": f"{tag} healthy neighbour"})
+        good = self._queue("add", {**fact, "content": f"{tag} backlog probe, healthy"})
         self._damage(damaged)
         return damaged, child, good
 
