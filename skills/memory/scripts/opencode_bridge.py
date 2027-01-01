@@ -150,7 +150,7 @@ def _request_bound(request: dict, key: str, default: int) -> int:
 
 def _prefetch_remote(*, query: str, namespace: str, session_id: str,
                      moment: str, limit: int, global_limit: int,
-                     budget_tokens: int) -> dict:
+                     budget_tokens: int, reserve: bool = False) -> dict:
     """Fetch one passive envelope from the configured fleet hub.
 
     ``fleet.transport`` is the canonical MCP client boundary shared by the
@@ -162,6 +162,9 @@ def _prefetch_remote(*, query: str, namespace: str, session_id: str,
     divergent OpenCode store.  Bound fields are passed only when non-default;
     this keeps calls to old hubs backwards-compatible while allowing updated
     hubs to preserve the explicit OpenCode tool contract.
+
+    ``reserve`` selects rows without marking them as delivered. This client
+    never acknowledges them, so the hub lets the reservation expire.
     """
     from fleet.transport import DeadlineExecutor, McpHttp, resolve_deadline_s
 
@@ -184,6 +187,8 @@ def _prefetch_remote(*, query: str, namespace: str, session_id: str,
         kwargs["global_limit"] = global_limit
     if budget_tokens != MCP_PREFETCH_BUDGET_TOKENS:
         kwargs["budget_tokens"] = budget_tokens
+    if reserve:
+        kwargs["reserve"] = True
     return client.prefetch(
         query,
         namespace=namespace,
@@ -856,6 +861,7 @@ def run_request(request: dict) -> dict:
                 limit=limit,
                 global_limit=global_limit,
                 budget_tokens=budget,
+                reserve=request.get("reserve") is True,
             )
         elif mode is TransportMode.local:
             import storelib  # noqa: PLC0415 - local path only

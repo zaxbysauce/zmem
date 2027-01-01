@@ -441,7 +441,8 @@ class KnowledgeJournal:
                      summary: str | None = None,
                      staked_at: str | None = None,
                      retry_ref: int | None = None,
-                     state: str = "applied") -> JournalEntry:
+                     state: str = "applied",
+                     latest: object = ...) -> JournalEntry:
         """Append the COMPLETING retry entry for a recovered attempt
         (#480 FB-008).  ``state`` is the retry's own state after the
         durable step (``pointer_queued`` in remote mode — the flush lane
@@ -456,14 +457,22 @@ class KnowledgeJournal:
         for the same digest stays in history (bounded retention) — the
         completing entry supersedes it as the identity's latest.
 
-        Only the retry command calls this (explicit-operator law): the
-        ordinary capture path never lands here.
+        ``latest``: the entry that the caller saw last (None: no entry).  It
+        is compared under the lock, and a difference refuses the write.
+
+        Only the retry and reconcile commands call this (explicit-operator
+        law): the ordinary capture path never lands here.
         """
         ref, locator = self._validate_identity(target_id, logical_key,
                                                locator, digest)
         self._validate_namespace(namespace)
         with self._locked():
             entries = self._read_entries()
+            if latest is not ... and latest != self._latest(
+                    entries, target_id, logical_key, namespace):
+                raise JournalError(
+                    "another command changed the journal for %r; nothing "
+                    "was written" % ref)
             identity = [e for e in entries
                         if e.target_id == target_id
                         and e.logical_key == logical_key
@@ -539,13 +548,15 @@ class KnowledgeJournal:
             return entry
 
     def mark(self, *, target_id: str, logical_key: str,
-             state: str, namespace: str = "") -> JournalEntry:
+             state: str, namespace: str = "",
+             digest: str | None = None) -> JournalEntry:
         """Advance the identity's LATEST ACTIVE entry along the validated
         transitions.
 
         The latest entry must be non-terminal: after ``applied`` or
         ``quarantined`` there is nothing active to advance — record a new
         intent first.  Marking the current state is an idempotent no-op.
+        ``digest``: refuse when the latest entry is for another text.
         """
         if state not in STATES:
             raise JournalError("unknown state %r (known: %s)" %
@@ -558,6 +569,10 @@ class KnowledgeJournal:
                 raise JournalError(
                     "no journal entry for target %r key %r; record_intent "
                     "must come first" % (target_id, logical_key))
+            if digest not in (None, latest.digest):
+                raise JournalError(
+                    "the latest entry for %r is for another text"
+                    % latest.ref)
             if latest.state in TERMINAL_STATES:
                 raise JournalError(
                     "identity %r has no ACTIVE entry (latest state %r at "

@@ -3,7 +3,7 @@
   "version": "0.176.1",
   "private": true,
   "type": "module",
-  "main": "index.mjs",
+  "main": "server.mjs",
   "description": "ZMem native OpenCode adapter: passive recall on the system transform, precompact re-injection, canonical Turn transcript capture, and zmem_recall / zmem_session_start / zmem_add tools (zmem issue #66).",
   "peerDependencies": {
     "@opencode-ai/plugin": "1.18.3"

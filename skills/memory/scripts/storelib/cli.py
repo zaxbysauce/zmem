@@ -824,6 +824,57 @@ def _knowledge_read_many(args, config, workflow) -> int:
     return code
 
 
+def _knowledge_reconcile(args, config, workflow) -> int:
+    """``knowledge reconcile``: a read-only preview.  ``--confirm`` is checked
+    on the read-only handle first, so a refused token writes nothing, and once
+    more on the writer's handle under the lease."""
+    import json as _json
+
+    def _reconcile_with(conn, *, apply: bool) -> dict:
+        return workflow.reconcile(
+            conn=conn, target_id=args.target, logical_key=args.key,
+            namespace=args.namespace, config=config, confirm=args.confirm,
+            apply=apply)
+
+    lease = conn = None
+    stdout = sys.stdout
+    try:
+        handle = _connect_existing_store_readonly()
+        try:
+            result = _reconcile_with(handle.conn, apply=False)
+        finally:
+            handle.close()
+        if args.confirm is not None and result["ok"]:
+            sys.stdout = sys.stderr  # the writer's progress lines
+            _wait_for_maintenance_clear("knowledge")
+            if _schema_host is not None:
+                _schema_host.assert_local_fs(STORE_PATH.resolve().parent)
+            lease = _acquire_writer_lease("knowledge-reconcile")
+            _require_supported_schema_stamp()
+            conn = _connect_existing_store()
+            assert_store_schema_compatible(conn, STORE_PATH)
+            result = _reconcile_with(conn, apply=True)
+    finally:
+        sys.stdout = stdout
+        if conn is not None:
+            conn.close()
+        _release_writer_lease(lease)
+    if args.json:
+        print(_json.dumps(result, ensure_ascii=False))
+    else:
+        print(f"[zmem] knowledge reconcile: {args.target}:{args.key} "
+              f"state={result['state']} note={result['note'] or '-'} "
+              f"applied={'yes' if result['applied'] else 'no'}")
+        problem = result.get("error") or result.get("warning")
+        if problem:
+            print(f"[zmem] knowledge: {problem}", file=sys.stderr)
+        for action in result["next_actions"]:
+            print(f"  next: {action}")
+        if result["confirm"]:
+            print(f"  token: {result['confirm']}")
+    return 0 if result["ok"] else 1
+
+
 def _cmd_knowledge(args) -> int:
     """The explicit knowledge-companion surface (PR1, 2026-11-13).
 
@@ -897,7 +948,8 @@ def _cmd_knowledge(args) -> int:
     # open, target write, or hub call.  The read-only surfaces
     # (read/check/status) are NOT gated: verification stays available with
     # capture switched off.
-    if sub in ("capture", "flush", "retry") and \
+    if (sub in ("capture", "flush", "retry")
+            or getattr(args, "confirm", None) is not None) and \
             (os.environ.get("ZMEM_CAPTURE", "1") or "").strip() == "0":
         return _fail(
             "knowledge %s is disabled: ZMEM_CAPTURE=0 (the operator kill "
@@ -919,6 +971,22 @@ def _cmd_knowledge(args) -> int:
                 "knowledge read-many reads the local store only; in remote "
                 "profile use 'knowledge read' for each note")
         return _knowledge_read_many(args, config, _workflow)
+    if sub == "reconcile":
+        try:
+            _workflow._refuse_credential_name(args.namespace, mode)
+            if mode == "remote":
+                return _fail(
+                    "knowledge reconcile checks the local store only; in "
+                    "remote profile use 'knowledge check' for each note")
+            refused = _require_known_target()
+            if refused is not None:
+                return refused
+            return _knowledge_reconcile(args, config, _workflow)
+        except (_workflow.WorkflowError, JournalError, DeliveryError) as exc:
+            return _fail(str(exc))
+        except (FileNotFoundError, RuntimeError, sqlite3.Error,
+                OSError) as exc:
+            return _fail(f"store unavailable: {exc}")
 
     # default_journal pre-creates the sidecar dir (journal lock order)
     journal = _workflow.default_journal()
@@ -1052,6 +1120,14 @@ def _cmd_knowledge(args) -> int:
             elif not result.get("ok"):
                 print(f"[zmem] knowledge: pointer {status}: "
                       f"{pointer.get('detail', '')}", file=sys.stderr)
+            elif result.get("previous_note") in ("absent", "retired"):
+                print(f"[zmem] knowledge: the previous note was "
+                      f"{result['previous_note']}", file=sys.stderr)
+            if result.get("warning"):
+                print(f"[zmem] knowledge: {result['warning']}",
+                      file=sys.stderr)
+            for action in result.get("next_actions") or ():
+                print(f"[zmem] knowledge: next: {action}", file=sys.stderr)
             return _capture_exit(result)
 
         # read / check / status: read-only surfaces.
@@ -1194,6 +1270,9 @@ def _cmd_knowledge(args) -> int:
                 print(f"[zmem] knowledge: "
                       f"{result.get('error') or 'retry refused'}",
                       file=sys.stderr)
+                for action in result.get("next_actions") or ():
+                    print(f"[zmem] knowledge: next: {action}",
+                          file=sys.stderr)
             return _emit(result, exit_code=1)
 
         # status
@@ -1236,7 +1315,8 @@ def _cmd_knowledge(args) -> int:
             pointer = row["pointer"]
             if pointer is None:
                 print(f"  pointer: {row['target']}:{row['key']} "
-                      f"(no verified pointer)")
+                      + ("(retired)" if row["retired"]
+                         else "(no verified pointer)"))
             else:
                 print(f"  pointer: {row['target']}:{row['key']} "
                       f"v{pointer['version']} row={pointer['row_id']} "
@@ -6153,6 +6233,18 @@ def _build_parser(only: str | None = None):
     k_retry.add_argument("--key", required=True)
     k_retry.add_argument("--namespace", default="user:global")
     k_retry.add_argument("--json", action="store_true")
+    k_rec = knowledge_sub.add_parser(
+        "reconcile",
+        help="name the state of one note (current, edited, absent, retired, "
+             "restored, interrupted, unlinked); read-only without --confirm "
+             "(local profile)")
+    k_rec.add_argument("--target", required=True)
+    k_rec.add_argument("--key", required=True)
+    k_rec.add_argument("--namespace", default="user:global")
+    k_rec.add_argument("--confirm", default=None, metavar="TOKEN",
+                       help="the token of a preview: bring a retired pointer "
+                            "back")
+    k_rec.add_argument("--json", action="store_true")
     k_status = knowledge_sub.add_parser(
         "status", help="config, journal, delivery queue and pointer state")
     k_status.add_argument("--target", default=None)

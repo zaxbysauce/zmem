@@ -718,6 +718,48 @@ class LinkPointerCasTest(_StoreTestCase):
             self._link(version=2, full_sha256=self.d2,
                        expected_row_id=first["row_id"])
 
+    def _withdraw(self) -> str:
+        from storelib import knowledge
+        row_id = self._current_row_id()
+        self.conn.execute("BEGIN IMMEDIATE")
+        self.assertTrue(knowledge.quarantine_pointer_row(
+            self.conn, row_id, reason="rescan"))
+        self.conn.commit()
+        return row_id
+
+    def test_unseen_withdrawal_is_refused(self):
+        """#632: the caller names the withdrawal that it saw; a later one
+        refuses the link, whatever row was expected."""
+        from storelib import knowledge
+        self._link()
+        first = self._withdraw()
+        for expected in (None, first):
+            with self.subTest(expected=expected), self.assertRaises(
+                    knowledge.KnowledgePointerWithdrawnError):
+                self._link(version=2, full_sha256=self.d2,
+                           expected_row_id=expected, withdrawn_row_id=None)
+        self.assertEqual(_live_rows(self.conn, self.ns, self.ref), [])
+        self.assertEqual(
+            self._link(withdrawn_row_id=first)["status"], "created")
+        # Withdrawn once more: the first row is not the newest any longer.
+        second = self._withdraw()
+        with self.assertRaises(knowledge.KnowledgePointerWithdrawnError):
+            self._link(withdrawn_row_id=first)
+        self.assertEqual(
+            self._link(withdrawn_row_id=second)["status"], "created")
+        # A caller that does not use the argument (a hub op) is unchanged.
+        self._withdraw()
+        self.assertEqual(self._link()["status"], "created")
+
+    def test_ordinary_tombstone_is_not_a_withdrawal(self):
+        first = self._link()
+        self.conn.execute(
+            "UPDATE memory SET superseded_at=? WHERE id=?",
+            (_schema.now_iso(), first["row_id"]))
+        self.conn.commit()
+        self.assertEqual(
+            self._link(withdrawn_row_id=None)["status"], "created")
+
     def test_version_regression_rejected(self):
         first = self._link()
         self._link(version=2, full_sha256=self.d2,
