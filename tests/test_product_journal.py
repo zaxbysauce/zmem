@@ -58,6 +58,7 @@ sys.argv = [os.path.join(scripts, "store.py")] + sys.argv[3:]
 sys.path.insert(0, scripts)
 
 from knowledge import delivery, documents, journal
+from knowledge.locking import LockError
 from storelib import knowledge as store_knowledge
 
 seen = {}
@@ -75,7 +76,7 @@ def reach(boundary):
             raise delivery.DeliveryError("injected")
         if "pointer" in boundary:
             raise sqlite3.OperationalError("injected")
-        raise journal.JournalError("injected")
+        raise LockError("injected")
     if action[1] == "intent":
         from knowledge import workflow
         note = documents.prepare_document("vault", action[2], action[3])
@@ -755,12 +756,14 @@ def _put_back(world: _World) -> None:
     path = _withdrawn_note(world, "put-back")
     for _ in range(2):
         path.unlink()
+        entries = world.journal("put-back")
         report = world.state("put-back")
         assert (report["state"], report["note"]) == ("retired", "absent")
         reply = world.capture("put-back", V1)
         assert reply.code == 1, (reply.code, reply.out)
         assert reply.body["pointer"]["status"] == "retired"
         assert path.read_bytes() == V1.encode("utf-8")
+        assert world.journal("put-back") == entries, "a stray intent"
     assert world.knowledge("reconcile", "put-back", "--confirm",
                            world.state("put-back")["confirm"]).code == 0
 
@@ -841,7 +844,16 @@ def _late_edit(world: _World) -> None:
     assert path.read_bytes() == EDIT.encode("utf-8")
     assert world.pointer("late-edit") is None, "a pointer to an edited file"
     assert reply.code == 2, (reply.code, reply.out)
-    path.write_bytes(V1.encode("utf-8"))
+    # The refused attempt is quarantined with the retired text.  The capture
+    # that puts the file back must work all the same.
+    assert world.journal("late-edit")[-1][1:] == ("quarantined", _sha(V1))
+    os.replace(path, path.with_name("my-edit.md"))
+    reply = world.capture("late-edit", V1)
+    assert reply.code == 1, (reply.code, reply.out)
+    assert reply.body["pointer"]["status"] == "retired", reply.body
+    assert path.read_bytes() == V1.encode("utf-8")
+    assert world.knowledge("retry", "late-edit").code != 0
+    assert world.pointer("late-edit") is None, "a retry needed no token"
     token = world.state("late-edit")["confirm"]
     assert world.knowledge("reconcile", "late-edit", "--confirm",
                            token).code == 0
