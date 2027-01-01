@@ -69,8 +69,7 @@ def test_a_locked_backup_without_the_row_is_not_cleared_later():
         for _ in range(2):
             line = _unproven(box.purge(target, extra=_scrub(box)),
                              "store-1.sqlite")
-            # "partial" stays, so a new backup would not end this.
-            assert "no purge command can change this" in line, line
+            assert "new one" in line, line  # the live entry has a record
 
 
 def test_a_locked_backup_with_the_row_ends_clean():
@@ -431,6 +430,27 @@ def test_a_not_verified_backup_keeps_partial_for_its_ids_only():
         stamps = dict(box.sql("SELECT id, purged_at FROM purged_id"))
         assert " partial" in stamps[empty], stamps
         assert " partial" not in stamps[target], stamps
+
+
+def test_deleting_the_bad_backup_ends_partial():
+    with purge_store() as box:
+        snapshot = _excerpt_only_backup(box, "store-1.sqlite")
+        target = box.add(TARGET)
+        first = _purge_with_a_locked_backup(box, target, "store-1.sqlite")
+        assert first.returncode == 6, (first.returncode, first.stderr)
+        _unproven(box.purge(target, extra=_scrub(box)), "store-1.sqlite")
+        # A directory that is not there shows nothing about the backups.
+        _clean(box.purge(target, extra=[
+            "--scrub-backups", "--out-dir", str(box.root / "missing")]))
+        stamp = "SELECT purged_at FROM purged_id"
+        assert " partial" in box.sql(stamp)[0][0]
+        snapshot.unlink()
+        _clean(box.purge(target, extra=_scrub(box)))
+        assert " partial" not in box.sql(stamp)[0][0], box.sql(stamp)
+        box.backup("store-2.sqlite")
+        result = box.purge(target, extra=_scrub(box))
+        _clean(result)
+        assert "NOT verified" not in result.stderr, result.stderr
 
 
 if __name__ == "__main__":
