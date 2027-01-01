@@ -129,6 +129,55 @@ def test_a_record_of_the_scrub_itself_does_not_warn():
             assert "WARNING" not in result.stdout, result.stdout
 
 
+# A clock that stands still: every run is in the same second.
+_FROZEN = "purge.now_iso = lambda: '2026-10-01T00:00:00Z'"
+
+
+def _frozen(box, mid, options=""):
+    return _clean(box.purge_with_fault(_FROZEN, mid, options=options))
+
+
+def test_the_record_of_a_scrub_is_later_than_a_live_entry_of_that_second():
+    with purge_store() as box:
+        other = box.add("gribblenock snorkelwump")
+        target = box.add(TARGET)
+        box.backup("store-1.sqlite")
+        _frozen(box, other)
+        _frozen(box, target)  # gets the next second, so the clock is behind
+        _frozen(box, target, ", scrub_backups=True")
+        result = box.purge(target, extra=_scrub(box))
+        assert "WARNING" not in _line(result, "store-1.sqlite"), result.stdout
+
+
+def test_an_entry_that_the_scrub_adds_is_later_than_the_live_entry():
+    with purge_store() as box:
+        box.add("a kept note that also says quibbleflux")
+        never = box.backup("store-1.sqlite")  # never had the row
+        target = box.add(TARGET)
+        box.backup("store-2.sqlite")
+        _frozen(box, target)
+        _frozen(box, target, ", scrub_backups=True")
+        ((added,),) = box.sql("SELECT purged_at FROM purged_id WHERE id=?",
+                              (target,), path=never)
+        assert " quoted" in added, added
+        assert added[:20] > _live_stamp(box, target)[:20], added
+        line = _line(box.purge(target, extra=_scrub(box)), "store-1.sqlite")
+        assert "an earlier search found" in line, line
+        assert "not searched" not in line, line
+
+
+def test_a_live_time_without_a_next_second_does_not_stop_the_scrub():
+    for when in ("9999-12-31T23:59:59Z", "2999-99-99T99:99:99Z"):
+        with purge_store() as box:
+            target = box.add(TARGET)
+            snapshot = box.backup("store-1.sqlite")
+            _clean(box.purge(target))
+            box.sql("UPDATE purged_id SET purged_at=? || substr(purged_at, "
+                    "21)", (when,))
+            _clean(box.purge(target, extra=_scrub(box)))
+            assert target not in box.ids(snapshot), when
+
+
 # -- item 50: a write that fails must not leave an old clean record ----------
 
 _LOCKED = """
@@ -175,9 +224,47 @@ def test_a_lock_that_stays_keeps_the_text_of_the_backups():
         assert target in box.ids(snapshot), "the only text to search for"
         assert "store.sqlite still holds" in first.stderr, first.stderr
         assert "backups were not scrubbed" in first.stderr, first.stderr
+        assert "same --scrub-backups directory" in first.stderr, first.stderr
+        assert "can still say" in first.stderr, first.stderr
+        assert "every other clean-up step ran" not in first.stderr
         again = box.purge(target, extra=_scrub(box))
         assert again.returncode == 5, (again.returncode, again.stderr)
         assert "store.sqlite still holds" in again.stderr, again.stderr
+
+
+def test_a_lock_that_stays_is_reported_without_backups_too():
+    with purge_store() as box:
+        target = box.add(TARGET)
+        _clean(box.purge(target))
+        first = box.purge_with_fault(
+            _LOCKED % 99
+            + "purge._verify_ledgers_clean = lambda *a: {'ledger': 1}", target)
+        assert first.returncode == 5, (first.returncode, first.stderr)
+        assert " verified" in _live_stamp(box, target), "precondition"
+        assert "can still say" in first.stderr, first.stderr
+        assert target in first.stderr, first.stderr
+        assert "backups were not scrubbed" not in first.stderr, first.stderr
+        assert "every other clean-up step ran" not in first.stderr
+
+
+def test_a_failed_write_for_a_new_id_keeps_the_record_of_a_retry_id():
+    with purge_store() as box:
+        old = box.add(TARGET)
+        _clean(box.purge(old))
+        before = _live_stamp(box, old)
+        assert " verified" in before, before
+        fresh = box.add("gribblenock snorkelwump")
+        first = box.purge_with_fault(
+            "import sqlite3\n"
+            "real = purge._set_stamp\n"
+            "def fail_once(*a, **k):\n"
+            "    purge._set_stamp = real\n"
+            "    raise sqlite3.OperationalError('database is locked')\n"
+            "purge._set_stamp = fail_once", fresh, old)
+        assert first.returncode == 6, (first.returncode, first.stderr)
+        assert "could not record the search" in first.stderr, first.stderr
+        assert _live_stamp(box, old) == before
+        assert " verified" not in _live_stamp(box, fresh)
 
 
 def test_residue_of_one_id_does_not_clear_partial_of_another():
