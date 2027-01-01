@@ -468,6 +468,43 @@ const scenarios = {
     return out;
   },
 
+  // A new prompt while the selection of the old turn still runs, and no idle
+  // event between them. The old selection would reach the hub first.
+  async competing() {
+    const one = remember(hubStore, "MARKER-ONE is the release codeword");
+    const session = new Session(await start(), "s-competing");
+    process.env.A12_HUB_DELAY = "2";
+    await session.prompt();
+    const open = session.step();
+    await until(() => prefetches().length === 1);
+    process.env.A12_HUB_DELAY = "4";
+    await session.prompt();
+    const second = await session.step();
+    delete process.env.A12_HUB_DELAY;
+    return { one, first: await open, second, again: await session.step(),
+      calls: prefetches().length, credit: credited(session.id) };
+  },
+
+  // More sessions than the limit push out a turn whose selection still runs.
+  async evicted() {
+    remember(hubStore, "MARKER-ONE is the release codeword");
+    const hooks = await start();
+    const victim = new Session(hooks, "s-victim");
+    process.env.A12_HUB_DELAY = "5";
+    await victim.prompt();
+    const open = victim.step();
+    await until(() => prefetches().length === 1);
+    const before = Date.now();
+    for (let i = 0; i < 300; i += 1) {
+      const other = new Session(hooks, "s-other-" + i);
+      await other.prompt();
+      await other.messagesTransform();
+    }
+    const out = { memory: await open, releasedMs: Date.now() - before };
+    await sleep(6000); // longer than the work of the ended call
+    return { ...out, credit: credited(victim.id) };
+  },
+
   // Dispose while the hub works for a request that no turn owns.
   async disposing() {
     remember(hubStore, "MARKER-ONE is the release codeword");

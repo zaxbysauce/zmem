@@ -1281,6 +1281,7 @@ export default async function zmemPlugin(input, options = {}) {
       if (fits()) break;
       if (id === keep) continue;
       bytes -= size(session);
+      endTurn(id); // its selection has no reader any more
       sessions.delete(id);
     }
   }
@@ -1296,7 +1297,10 @@ export default async function zmemPlugin(input, options = {}) {
   }
 
   function startTurn(sessionId, session, id) {
-    // The old turn is not aborted: its last request can still be in flight.
+    // A selection that still runs competes with the new one for the single
+    // delivery of the hub, so it ends. A complete answer stays valid: a request
+    // of the old turn can still be in flight with it.
+    if (session.turn && session.turn.pending) session.turn.end.abort();
     session.turn = { id, attempts: 0, pending: null, memory: null,
       end: new AbortController() };
     // No chat.message announced this turn, so its message is stored already.

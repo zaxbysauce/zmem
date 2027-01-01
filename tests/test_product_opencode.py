@@ -177,6 +177,16 @@ def test_lifetime() -> None:
     assert out["secondAgain"] == [second], "a late idle event ended the turn"
     assert out["calls"] == 2
 
+    out = run("competing")
+    assert out["first"] == [], out
+    text = only(out["second"], "MARKER-ONE")
+    assert out["again"] == [text]
+    assert out["calls"] == 2 and out["credit"] == [out["one"]], out
+
+    out = run("evicted")
+    assert out["memory"] == [] and out["credit"] == [], out
+    assert out["releasedMs"] < 3000, "the call of a removed session goes on"
+
     out = run("cancelled")
     assert out["cancelled"] == []
     assert out["releasedMs"] < 3000, "the cancelled call was not released"
