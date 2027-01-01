@@ -137,6 +137,7 @@ from storelib.write import (  # noqa: E402
 # never newly verified — the payload demotion helper is shared with the
 # sync ingest path so both import lanes apply byte-identical semantics.
 from storelib.knowledge import demote_imported_payload  # noqa: E402
+from storelib.path_pattern import usable_pattern  # noqa: E402
 
 
 # Sidecars a sqlite database can leave beside its main file. Duplicated here
@@ -460,6 +461,15 @@ def _sanitize_staged_store(staged: sqlite3.Connection,
                 staged.execute(
                     "UPDATE memory SET content_norm=? WHERE id=?",
                     (_expected_norm, mid))
+        if "path_pattern" in cols and "path_pattern" in row.keys() and row["path_pattern"]:
+            # The writer's rules, also for the pattern (issue #738).
+            pattern = usable_pattern(row["path_pattern"])
+            if pattern != row["path_pattern"]:
+                staged.execute("UPDATE memory SET path_pattern=? WHERE id=?",
+                               (pattern, mid))
+            if not pattern:
+                print(f"[import] {mid}: the path pattern is not allowed and was "
+                      "left out")
         if "content_norm" in cols:
             _clear_content_norm_dirty(staged, mid)
         counters["added"] += 1

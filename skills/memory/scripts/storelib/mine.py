@@ -2436,6 +2436,7 @@ _PROMOTE_COLUMNS = (
     "signal", "ingestion_ts", "valid_from", "valid_until", "update_of",
     "taint", "superseded_at", "supersede_reason",
     "merged_from", "trust_score", "applied_count", "violated_count", "state_rev",
+    "path_pattern",
 )
 
 # PRR-015: associated (non-derivable) tables promoted alongside memory rows —
@@ -2577,6 +2578,7 @@ def cmd_promote_store(conn: sqlite3.Connection, *, from_path: str,
     # Lazy import avoids a module-level cycle (sync imports write; mine is
     # imported by cli alongside both).
     from storelib import generation as _store_generation
+    from storelib.path_pattern import usable_pattern
     from storelib.schema import _commit, _normalize_content
     from storelib.sync import _ingest_row, _validate_sync_row, _is_purged
     from storelib.write import _DURABLE_KEEPER_FILTER
@@ -2727,6 +2729,12 @@ def cmd_promote_store(conn: sqlite3.Connection, *, from_path: str,
                 print(f"[zmem] promote-store: would skip one malformed row "
                       f"({exc})")
             continue
+        # The validator drops this key: on the JSONL wire it is its own record.
+        if obj.get("path_pattern"):
+            validated["path_pattern"] = usable_pattern(obj["path_pattern"])
+            if not validated["path_pattern"]:
+                print(f"[zmem] promote-store: {validated['id']} lands without "
+                      "its path pattern, which is not allowed")
         # Track which optional fields the VALIDATOR defaulted (absent from
         # the source), so --dry-run can summarize the shape change honestly.
         for key in ("taint", "valid_until", "update_of", "supersede_reason"):

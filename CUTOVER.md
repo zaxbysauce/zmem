@@ -29,7 +29,7 @@ python skills/memory/scripts/doctor.py --project <repo> --format human
 - local/non-OneDrive path safety
 - Python, SQLite FTS5, Node, and Windows shell prerequisites
 - best-effort read/write access to the target path
-- schema compatibility against current v20
+- schema compatibility against current v21
 - `embeddings_health` check: active profile vs stored vector dimension,
   rows with/without embeddings, shipped-profile inventory, and warnings
   when a non-temporary store runs `ZMEM_EMBED_PROFILE=fake` (issue #63)
@@ -308,7 +308,11 @@ shared-store machines before the first v19 client opens the store
 per-row `state_rev` column and its trigger) moved FORWARD to 20 the same
 way: a client still at FORWARD 19 REFUSES a v20 store — update ALL zmem
 clients on shared-store machines before the first v20 client opens the
-store.
+store. Schema 21 (issue #738) adds `memory.path_pattern` and
+`applied_ops.changed` and moved FORWARD to 21 the same way: an older client
+would lose a path pattern when it updates or exports a row, so it REFUSES a
+v21 store. There is no downgrade: back up the v20 store first, and restore
+that backup if you must return to v20.
 NUMBERING: #179's `entity_card` bump owns 17 as a STAMP-ONLY step; this
 PR's occurrence DDL renumbered 17 -> 18 at rebase because one integer can
 never carry two schema definitions (a `ver < 17` guard would skip the DDL

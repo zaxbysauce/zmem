@@ -2332,6 +2332,39 @@ def _obligation_injection_rows(conn, data_dir, namespace, session_id, moment,
     return pending_ids, rows
 
 
+def _path_pattern_rows(conn, recall_module, namespace, file_path, exclude_ids,
+                       min_confidence, with_global):
+    """The memories whose path pattern matches the edited file (issue #738).
+
+    The match replaces the relevance floor and nothing else. All other checks
+    of a passive row are made here, before the limit: a withheld row must not
+    take the place of a good one.
+    """
+    from storelib import obligations, path_pattern
+
+    names = list(recall_module._expand_namespace_aliases(conn, namespace) or [])
+    if with_global:
+        names.append(recall_module.GLOBAL_NAMESPACE)
+    floor = (recall_module.CONFIDENCE_FLOOR if min_confidence is None
+             else min_confidence)
+    rows = []
+    for mid, row_namespace in path_pattern.matching_ids(conn, names, file_path):
+        if mid in exclude_ids:
+            continue
+        # Superseded, not valid now, expired or with a credential: no row.
+        row = obligations.eligible_memory(conn, row_namespace, mid)
+        if (row is None or row.get("taint") == "untrusted_web"
+                or not (row.get("confidence") or 0) >= floor
+                or recall_module._classify_injection(row)
+                or not selective_inject_filter([row])[0]):
+            continue
+        # Just below a planned obligation, above each ordinary row.
+        rows.append({**row, "_path_pattern": True, "_delivery_priority": 1.2})
+        if len(rows) == path_pattern.MAX_ROWS_PER_CALL:
+            break
+    return rows
+
+
 def select_and_budget_for_injection(
     conn,
     *,
@@ -2781,6 +2814,7 @@ def select_and_budget_for_injection(
     # Local sidecars are never consulted for scoped remote or offline pulls.
     votes = {}
     obligation_rows = []
+    pattern_rows = []
     if (namespace and max(0, limit) > 0 and not no_telemetry
             and principal is None and harness is None and authorized_namespaces is None):
         try:
@@ -2791,6 +2825,18 @@ def select_and_budget_for_injection(
             exclusions = _ordered_unique(exclusions + pending_ids)
         except (OSError, ValueError, RecursionError):
             pass
+        file_path = (pretool_input.get("file_path")
+                     if moment == "pretool" and isinstance(pretool_input, dict) else None)
+        if isinstance(file_path, str) and file_path:
+            try:
+                # delivered_ids too: a strong operation match can release a row
+                # for a second delivery, a path match cannot.
+                pattern_rows = _path_pattern_rows(
+                    conn, recall_module, namespace, file_path,
+                    set(exclusions) | set(delivered_ids) | set(exclude_ids or ()),
+                    effective_min_confidence, global_limit > 0)
+            except Exception:
+                pass  # An older store has no patterns; recall still runs.
         weighting_name = getattr(
             _schema_meta, "INJECT_RECEIPT_WEIGHTING_ENV", "ZMEM_INJECT_RECEIPT_WEIGHTING"
         )
@@ -2800,7 +2846,7 @@ def select_and_budget_for_injection(
                 votes = session_receipt.citation_counts(resolved_data, namespace)
             except (OSError, ValueError, TypeError, RecursionError):
                 pass
-    local_admission = bool(votes or obligation_rows)
+    local_admission = bool(votes or obligation_rows or pattern_rows)
 
     # Discover and gate page candidates before invoking ordinary recall so its
     # budget stays byte-identical on calls where no usable page exists. Only a
@@ -2954,6 +3000,17 @@ def select_and_budget_for_injection(
             if votes:
                 project_namespaces = recall_module._expand_namespace_aliases(conn, namespace)
                 rows = _apply_passive_priority(rows, votes, namespace, limit, project_namespaces)
+            if pattern_rows:
+                recall_module._mask_legacy_card_rows(pattern_rows, conn)
+                # A row that recall also found keeps its scores, but it comes
+                # first, so the budget does not drop it before other rows.
+                found = {row["id"]: row for row in rows}
+                pattern_ids = {row["id"] for row in pattern_rows}
+                rows = ([{**found[row["id"]], "_delivery_priority": 1.2}
+                         if row["id"] in found else row for row in pattern_rows]
+                        + [row for row in rows if row["id"] not in pattern_ids])
+                candidate_ids = _ordered_unique(
+                    candidate_ids + [row["id"] for row in pattern_rows])
             if obligation_rows:
                 obligation_rows = [
                     row for row in obligation_rows
@@ -3140,7 +3197,7 @@ def select_and_budget_for_injection(
         secret_withheld_count = len(withheld_rows)
         excluded = [rid for rid in exclusions if rid in candidate_ids]
         if any((row.get("type") == "page" or row.get("_obligation_preview")
-                or row.get("_obligation_namespace"))
+                or row.get("_obligation_namespace") or row.get("_path_pattern"))
                and not row.get("withheld_for_secret")
                for row in rows if isinstance(row, dict)):
             reason = "injected"
@@ -3221,6 +3278,7 @@ def select_and_budget_for_injection(
         bump_rows = [row for row in ledger_rows
                      if not row.get("link_relation")
                      and not row.get("_obligation_namespace")
+                     and not row.get("_path_pattern")
                      and not row.get("_graph_arrival_only")]
         if bump_rows and not reserve and not no_telemetry:
             try:
@@ -3287,7 +3345,8 @@ def select_and_budget_for_injection(
             rows = [
                 {key: value for key, value in row.items()
                  if key not in ("_delivery_priority", "_obligation_namespace", "_obligation_operation",
-                                "_obligation_generation", "_obligation_preview")}
+                                "_obligation_generation", "_obligation_preview",
+                                "_path_pattern")}
                 for row in rows
             ]
         envelope = build_injection_envelope(

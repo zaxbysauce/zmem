@@ -2228,6 +2228,14 @@ cost of a recall (interpreter/imports, sqlite_vec, model/tokenizer read+hash,
 session construction, inference, SQL) against a fresh fixture store; it refuses
 to open an existing store and forces `ZMEM_MODEL_AUTODOWNLOAD=0`.
 
+#### Path patterns
+
+`store.py add --path-pattern 'migrations/**'` ties a memory to files. The
+pre-tool recall then delivers it when a tool is about to change a matching file
+of the project, even when the text of the memory does not match. All other
+checks stay, and at most two such rows are added for each call. Local mode only.
+See [the rules](skills/memory/references/cli-reference.md#path-patterns).
+
 #### Local obligations and passive recall receipts
 
 Use the local store CLI to schedule an existing memory for a related command.

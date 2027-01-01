@@ -26,6 +26,7 @@ import embed_profiles as _profiles
 from storelib.entity import link_memory_entities, relink_memory, split_tag_tokens
 from storelib.mine import _sanitize_error_text, _sanitize_pack_content
 from storelib.schema import ALLOWED_SIGNALS, ALLOWED_TYPES, ALLOWED_TAINTS, GLOBAL_NAMESPACE, MAX_CONTENT_CHARS, PURGED_EVIDENCE, SIGNAL_CONFIDENCE, STATE_EXPIRY_CLASSES, STORE_PATH, _clear_content_norm_dirty, _commit, _normalize_content, _parse_iso_to_epoch, now_iso
+from storelib.path_pattern import normalize_pattern
 from storelib.state_expiry import validate_inject_until
 from storelib.write import _DURABLE_KEEPER_FILTER, _SQLiteAddTransaction
 from storelib.prepared_embedding import StalePreparedEmbedding, VectorPreparationUnavailable, prepare_embedding
@@ -357,7 +358,8 @@ def _cmd_export_jsonl_body(
         f"""SELECT id, namespace, type, content, tags, source_ref, confidence, signal,
                    valid_from, valid_until, update_of, taint,
                    ingestion_ts, superseded_at, supersede_reason, merged_from,
-                   trust_score, applied_count, violated_count, state_rev
+                   trust_score, applied_count, violated_count, state_rev,
+                   path_pattern
             FROM memory {where}
             ORDER BY ingestion_ts, id""",
         params,
@@ -509,6 +511,12 @@ def _cmd_export_jsonl_body(
                 "inject_until": x["inject_until"],
                 "expiry_class": x["expiry_class"],
             })
+        # v21 (issue #738): a record of its own and not a field of the row. An
+        # importer before v21 ignores an unknown field without a word, but it
+        # reports an unknown record (the strict import refuses the file).
+        if r["path_pattern"]:
+            _emit({"kind": "memory_path_pattern", "memory_id": r["id"],
+                   "path_pattern": r["path_pattern"]})
 
     # v13 (issue #65, 10.7): episodes round-trip in the same stream. Only
     # memberships whose episode AND member memory are BOTH in the exported set
@@ -1538,6 +1546,18 @@ def _validate_expiry_record(obj: dict, lineno: int | None = None) -> dict:
             "inject_until": inject_until, "expiry_class": expiry_class}
 
 
+def _validate_path_pattern_record(obj: dict) -> tuple[str, str]:
+    """``(memory_id, pattern)`` of a `memory_path_pattern` record (#738).
+
+    Raises ValueError; the text never repeats the pattern. The caller attaches
+    the pattern to its memory row, which can come later in the file.
+    """
+    memory_id = obj.get("memory_id")
+    if not isinstance(memory_id, str) or not _INGEST_ID_RE.match(memory_id):
+        raise ValueError("field 'memory_id' must be a 36-char UUID-shaped string")
+    return memory_id, normalize_pattern(obj.get("path_pattern"))
+
+
 def _apply_expiry_record(conn: sqlite3.Connection, obj: dict) -> None:
     """Apply ONE validated `memory_expiry` record to the store (issue #173).
 
@@ -1765,6 +1785,8 @@ def _ingest_row(conn: sqlite3.Connection, obj: dict, *, allow_tombstones: bool,
     applied_count = obj.get("applied_count", 0)
     violated_count = obj.get("violated_count", 0)
     state_rev = 0 if peer_import else obj.get("state_rev", 0)
+    # v21 (issue #738): already validated; only on a row that has one.
+    path_pattern = obj.get("path_pattern", "")
 
     # Stage inference before obtaining SQLite's writer lock.  These reads are
     # only an optimization: the row and purge checks are repeated under the
@@ -1808,6 +1830,10 @@ def _ingest_row(conn: sqlite3.Connection, obj: dict, *, allow_tombstones: bool,
         ).fetchone()
 
         if local is not None:
+            if path_pattern and local["path_pattern"] != path_pattern:
+                print(f"[zmem] ingest-jsonl: existing memory {mid} kept its own "
+                      "path pattern; the one in the file was not applied",
+                      file=sys.stderr)
             merge_written = False
             # Issue #503: peer rows remain skips; authoritative existing ids
             # converge only the approved state fields, never row identity or lineage.
@@ -2055,13 +2081,15 @@ def _ingest_row(conn: sqlite3.Connection, obj: dict, *, allow_tombstones: bool,
                     superseded_at, supersede_reason,
                     ingestion_ts, retrieval_count, last_retrieved,
                     embedding, embedding_model, embedded_at, merged_from, content_norm,
-                    trust_score, applied_count, violated_count, state_rev)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,NULL,NULL,'',NULL,?,?,?,?,?,?)""",
+                    trust_score, applied_count, violated_count, state_rev,
+                    path_pattern)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,NULL,NULL,'',NULL,?,?,?,?,?,?,?)""",
                 (mid, namespace, type_, content, tags, source_ref, shash,
                  confidence, signal, valid_from, valid_until, update_of, taint,
                  superseded_at, supersede_reason,
                  ingestion_ts, merged_from, _normalize_content(content),
-                 trust_score, applied_count, violated_count, state_rev),
+                 trust_score, applied_count, violated_count, state_rev,
+                 path_pattern),
             )
             _clear_content_norm_dirty(conn, mid)
             _store_generation.bump_mutation_generation(conn)  # issue #474 census
@@ -2221,6 +2249,13 @@ def _ingest_row(conn: sqlite3.Connection, obj: dict, *, allow_tombstones: bool,
                       "as its own row (contradictions never merge)",
                       file=sys.stderr)
                 existing = None
+        if existing and path_pattern and conn.execute(
+                "SELECT path_pattern FROM memory WHERE id=?",
+                (existing["id"],)).fetchone()[0] != path_pattern:
+            print(f"[zmem] ingest-jsonl: dedup skipped for row {mid}: "
+                  f"{existing['id']} does not have its path pattern; stored as "
+                  "its own row", file=sys.stderr)
+            existing = None
         if existing:
             report_left_out_tags(_merge_on_dedup(
                 conn, existing["id"], confidence, signal, tags, now=tx_now), existing["id"])
@@ -2293,13 +2328,13 @@ def _ingest_row(conn: sqlite3.Connection, obj: dict, *, allow_tombstones: bool,
                 superseded_at, ingestion_ts,
                 retrieval_count, last_retrieved, embedding, embedding_model, embedded_at,
                 merged_from, content_norm, trust_score, applied_count, violated_count,
-                state_rev)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?,0,NULL,?,?,?,?,?,?,?,?,?)""",
+                state_rev, path_pattern)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?,0,NULL,?,?,?,?,?,?,?,?,?,?)""",
             (mid, namespace, type_, content, tags, source_ref, shash,
              confidence, signal, valid_from, valid_until, update_of, taint,
              ingestion_ts, emb, emb_model, embedded_at,
              merged_from, _normalize_content(content), trust_score,
-             applied_count, violated_count, state_rev),
+             applied_count, violated_count, state_rev, path_pattern),
         )
         _clear_content_norm_dirty(conn, mid)
         _store_generation.bump_mutation_generation(conn)  # issue #474 census
@@ -2471,6 +2506,7 @@ def _strict_staged_rows(spool: tempfile.SpooledTemporaryFile) -> list[tuple[str,
     spool.seek(0)
     text = io.TextIOWrapper(spool, encoding="utf-8", newline="\n")
     rows: list[tuple[str, dict]] = []
+    path_patterns: dict[str, str] = {}
     physical_lineno = 0
     try:
         while True:
@@ -2488,7 +2524,7 @@ def _strict_staged_rows(spool: tempfile.SpooledTemporaryFile) -> list[tuple[str,
             line = raw_line.rstrip("\r\n").strip()
             if not line:
                 continue
-            if len(rows) >= STRICT_MAX_ROWS:
+            if len(rows) + len(path_patterns) >= STRICT_MAX_ROWS:
                 raise ValueError(
                     f"input exceeds strict staging limit of {STRICT_MAX_ROWS} rows"
                 )
@@ -2523,10 +2559,19 @@ def _strict_staged_rows(spool: tempfile.SpooledTemporaryFile) -> list[tuple[str,
                 expiry = _validate_expiry_record(obj, lineno)
                 expiry["_source_lineno"] = lineno
                 rows.append(("memory_expiry", expiry))
+            elif kind == "memory_path_pattern":
+                mid, pattern = _validate_path_pattern_record(obj)
+                if path_patterns.setdefault(mid, pattern) != pattern:
+                    raise ValueError("memory_path_pattern conflicts with another record")
             else:
                 raise ValueError(f"unknown kind {kind!r}")
     finally:
         text.detach()
+    for table, obj in rows:
+        if table == "memory" and obj["id"] in path_patterns:
+            obj["path_pattern"] = path_patterns.pop(obj["id"])
+    if path_patterns:
+        raise ValueError("memory_path_pattern references a memory that is not in the file")
     if not rows:
         raise ValueError("input is empty -- nothing to ingest")
     return rows
@@ -3308,6 +3353,11 @@ def cmd_ingest_jsonl(conn: sqlite3.Connection, *, in_path: str,
     indexed_expiry_lines: set[int] = set()
     # The file's applied rows that have an expiry record (issue #720).
     rows_with_expiry: dict[str, dict] = {}
+    # v21 (issue #738): the pattern of each row, from pass A because the record
+    # follows its row; then the rows that got theirs, and all records by line.
+    path_patterns: dict[str, str] = {}
+    rows_with_pattern: set[str] = set()
+    pattern_lines: list[tuple[int, str]] = []
     prior_pending_links = set()
     has_authority = conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' "
@@ -3371,6 +3421,11 @@ def cmd_ingest_jsonl(conn: sqlite3.Connection, *, in_path: str,
                 known_expiry.setdefault(_rec["memory_id"], []).append(
                     (_ln, _rec))
                 indexed_expiry_lines.add(_ln)
+            elif isinstance(_o, dict) and _o.get("kind") == "memory_path_pattern":
+                try:
+                    path_patterns.setdefault(*_validate_path_pattern_record(_o))
+                except ValueError:
+                    continue
     except (UnicodeDecodeError, OSError):
         pass
     finally:
@@ -3583,9 +3638,19 @@ def cmd_ingest_jsonl(conn: sqlite3.Connection, *, in_path: str,
                         # line already consumed by a pair commit stays out.
                         _lst.append((lineno, _rec_b))
                     continue
+                if _kind == "memory_path_pattern":
+                    _mid, _pattern = _validate_path_pattern_record(obj)
+                    if path_patterns.get(_mid) != _pattern:
+                        raise ValueError(
+                            "memory_path_pattern conflicts with another record")
+                    pattern_lines.append((lineno, _mid))
+                    continue
                 if _kind != "memory":
                     raise ValueError(f"unknown kind {_kind!r}")
                 obj = _validate_sync_row(obj, lineno)
+                if obj["id"] in path_patterns:
+                    obj["path_pattern"] = path_patterns[obj["id"]]
+                    rows_with_pattern.add(obj["id"])
             except Exception as e:
                 # Broad on purpose: a per-line parse guard must never let hostile
                 # input abort the whole file. A pathologically deeply nested JSON
@@ -4069,6 +4134,13 @@ def cmd_ingest_jsonl(conn: sqlite3.Connection, *, in_path: str,
                   "re-ingest after a writable open migrates this store to v13",
                   file=sys.stderr)
             malformed += len(pending_episodes) + len(pending_memberships)
+
+    for lineno, _mid in pattern_lines:
+        if _mid not in rows_with_pattern:
+            print(f"[zmem] ingest-jsonl: malformed line {lineno}: "
+                  "memory_path_pattern references a memory that is not in the file",
+                  file=sys.stderr)
+            malformed += 1
 
     # v15 (issue #173), #347: apply every REMAINING memory_expiry record
     # after all memory rows landed — records consumed by a pair commit are

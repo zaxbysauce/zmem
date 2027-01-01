@@ -722,7 +722,8 @@ def apply_ops(conn: sqlite3.Connection, ops: list[dict[str, Any]],
             # scoped PER PRINCIPAL: one caller's op_id cannot pre-claim or
             # disclose another caller's canonical id (review PRR-016).
             row = conn.execute(
-                "SELECT status, canonical_id, applied_at FROM applied_ops"
+                "SELECT status, canonical_id, applied_at, changed"
+                " FROM applied_ops"
                 " WHERE op_id=? AND principal=?",
                 (op_id, principal or "")).fetchone()
             if row is not None:
@@ -763,7 +764,8 @@ def apply_ops(conn: sqlite3.Connection, ops: list[dict[str, Any]],
                                 target = named
                         elif recorded:
                             reports = _add_changed_source(
-                                conn, args, recorded, row["applied_at"])
+                                conn, args, recorded, row["applied_at"],
+                                row["changed"])
                     except (UnicodeError, sqlite3.Error):
                         # The op keeps its verdict and the batch goes on, unless
                         # the error also ended the transaction.
@@ -992,8 +994,8 @@ def apply_ops(conn: sqlite3.Connection, ops: list[dict[str, Any]],
                                        if _want_cls and not _want_until else ())))
                     conn.execute(
                         "INSERT INTO applied_ops (op_id, principal, status,"
-                        " canonical_id, applied_at) VALUES (?, ?, 'committed',"
-                        " ?, ?)",
+                        " canonical_id, applied_at, changed)"
+                        " VALUES (?, ?, 'committed', ?, ?, 0)",
                         (op_id, principal or "", _replay, _now()))
                     canonical[op_id] = _replay
                     committed_ids.add(op_id)
@@ -1041,12 +1043,15 @@ def apply_ops(conn: sqlite3.Connection, ops: list[dict[str, Any]],
                                      prepared.get(index))
                 conn.execute(f"RELEASE SAVEPOINT {savepoint}")
                 if receipt["status"] == "committed":
+                    # A replay of an add or capture reports from this flag.
+                    changed = (int(bool(receipt.get("deduped")))
+                               if kind in ("add", "capture") else None)
                     conn.execute(
                         "INSERT INTO applied_ops (op_id, principal, status,"
-                        " canonical_id, applied_at) VALUES (?, ?, 'committed',"
-                        " ?, ?)",
+                        " canonical_id, applied_at, changed)"
+                        " VALUES (?, ?, 'committed', ?, ?, ?)",
                         (op_id, principal or "", receipt.get("canonical_id"),
-                         _now()))
+                         _now(), changed))
                     if receipt.get("canonical_id"):
                         canonical[op_id] = receipt["canonical_id"]
                     committed_ids.add(op_id)
@@ -1167,27 +1172,30 @@ def _scrub_source_ref(value: Any) -> str:
     return ref if is_hex_session_ref(ref) else _scrub(ref)
 
 
-def _add_changed_source(conn, args: Any, memory_id: str, applied_at: str) -> bool:
+def _add_changed_source(conn, args: Any, memory_id: str, applied_at: str,
+                        changed: Optional[int]) -> bool:
     """Did this recorded add or capture fold into an existing procedure source?
 
-    The ledger does not record a fold. A procedure that cites the row and is at
-    least as old as the op proves it: a fresh add mints its row id, so nothing
-    cited it yet. The identical-content lane also answers with an existing row, but
-    it never runs the writer and changes nothing, so an equal text means False.
-    That is wrong for one fold: an add that renewed an expired state row (#720)
-    has the same text and did change the row. The ledger cannot tell it from an
-    identical add that came after the renewal, so its replay stays silent too;
-    the caller still retries the retirement. Two later events can also mislead
-    this check: an in-place rewrite of the row text, and a clock that steps back.
+    ``changed`` is what the ledger recorded at the first application (issue
+    #768), and a procedure counts only when it is at least as old as the op.
+
+    An op that a store before schema 21 recorded has no flag (NULL). Then the
+    procedure is the proof: a fresh add mints its row id, so nothing cited it
+    yet. The identical-content lane also answers with an existing row, but it
+    never runs the writer and changes nothing, so an equal text means False.
+    That is wrong for an add that renewed an expired state row (#720); its
+    replay stays silent, and the caller still retries the retirement. An
+    in-place rewrite of the row text also misleads this check.
     """
     from storelib import procedures
 
-    if not isinstance(args, Mapping):
-        return False
-    if conn.execute(
-            "SELECT 1 FROM memory WHERE id=? AND namespace=? AND content=?",
-            (memory_id, _effective_namespace(args),
-             _scrub(str(args.get("content", ""))))).fetchone():
+    if changed is None:
+        if not isinstance(args, Mapping) or conn.execute(
+                "SELECT 1 FROM memory WHERE id=? AND namespace=? AND content=?",
+                (memory_id, _effective_namespace(args),
+                 _scrub(str(args.get("content", ""))))).fetchone():
+            return False
+    elif not changed:
         return False
     return procedures.source_had_procedure(conn, memory_id, applied_at)
 

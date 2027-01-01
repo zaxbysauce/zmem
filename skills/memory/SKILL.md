@@ -55,7 +55,7 @@ request. Do not promote a procedure from a single unverified observation.
 
 ## Schema 16 and forward compatibility
 
-The current v20 store format includes the Schema 16 upgrade boundary.
+The current v21 store format includes the Schema 16 upgrade boundary.
 Stores below Schema 16 are **UPGRADE-REQUIRED**. The entity kinds v2 are
 `person`, `project`, `tool`, `preference`, `host`, `service`, `model`, `repo`,
 `file`, `command`, `error_class`, and `other`. `entity_card` uses a REJECT
@@ -64,12 +64,13 @@ is the explicit newer-schema override. It bypasses the compatibility guard and
 may expose this version to a store format it cannot safely update. Back up the
 store before enabling it, and avoid writes unless compatibility is verified.
 The compatibility guard uses
-`FORWARD_COMPAT_SCHEMA_VERSION`, whose current forward ceiling is 20.
+`FORWARD_COMPAT_SCHEMA_VERSION`, whose current forward ceiling is 21.
 
-Schema 20 adds a per-row `state_rev` for authoritative ingest. Update every
-client that shares the store before a v20 client opens it. Clients with a
-forward ceiling of 19 refuse a migrated store. Back up the v19 store before
-upgrading and use that backup if you must return to v19.
+Schema 20 adds a per-row `state_rev` for authoritative ingest. Schema 21 adds
+the optional path pattern of a memory. Update every client that shares the
+store before a v21 client opens it. Clients with a forward ceiling of 20 refuse
+a migrated store. Back up the v20 store before upgrading and use that backup if
+you must return to v20.
 
 The detailed historical guidance also documents the verified Codex hook
 matcher, checkpoint hazard verbs, and unsupported ZCode SubagentStart and

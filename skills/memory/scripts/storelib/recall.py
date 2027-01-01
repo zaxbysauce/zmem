@@ -1082,6 +1082,19 @@ def _embeddings_profile_identity() -> str:
     return "avail:%s:obj:%s" % (avail, id(prof))
 
 
+def _attach_path_patterns(conn: sqlite3.Connection, rows: list) -> None:
+    """Add ``path_pattern`` to each shown row that has one (issue #738)."""
+    shown = {row["id"]: row for row in rows if not row.get("withheld_for_secret")}
+    if not shown:
+        return
+    for start in range(0, len(shown), 500):
+        ids = list(shown)[start:start + 500]
+        for mid, pattern in conn.execute(
+                "SELECT id, path_pattern FROM memory WHERE path_pattern != '' "
+                f"AND id IN ({','.join('?' * len(ids))})", ids):
+            shown[mid]["path_pattern"] = pattern
+
+
 def _ns_migration_map(conn: sqlite3.Connection) -> dict:
     """The {old_namespace: new_namespace} map recorded by the v5 migration
     (meta key 'ns_migration_v5'), or {} if absent/unparseable."""
@@ -5168,6 +5181,7 @@ def _recall_memory_impl(
         # list keeps working for every library caller (the return value below).
         if not for_injection:
             _attach_evidence_ids(conn, results)
+            _attach_path_patterns(conn, results)
         tokens_used = sum(estimate_tokens(r.get("content", "") or "") for r in results)
         envelope = {
             "results": results,
