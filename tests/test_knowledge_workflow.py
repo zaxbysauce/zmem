@@ -581,6 +581,46 @@ class WithdrawalWindowTests(unittest.TestCase):
                 self.assertTrue(fresh["ok"], fresh)
                 self.assertEqual(fresh["version"], 2)
 
+    def test_retired_reply_names_the_withdrawn_version(self):
+        self._fresh()
+        self._save(NOTE_V1)
+        self._save(NOTE_V2)
+        with self._meanwhile("record_intent", self._end_pointer):
+            reply = self._save(NOTE_V2)
+        self.assertEqual((reply["pointer"]["status"], reply["version"]),
+                         ("retired", 2))
+        self.assertEqual(self._save(NOTE_V2)["version"], 2)
+
+    def test_retry_when_its_expected_row_is_withdrawn(self):
+        """The stake names a live row, and that row is withdrawn before or
+        during the retry: other text must not end without a next step."""
+        for during in (False, True):
+            with self.subTest(during=during):
+                self._fresh()
+                self._save(NOTE_V1)
+                row_id = self._live().row_id
+
+                def lose():
+                    raise store_knowledge.KnowledgePointerCasError("lost")
+
+                with self._meanwhile("link_pointer", lose):
+                    self.assertEqual(
+                        self._save(NOTE_V2)["pointer"]["status"], "cas_stale")
+                if during:
+                    with self._meanwhile("link_pointer", self._end_pointer):
+                        reply = self._run(workflow.retry)
+                    self.assertFalse(reply["ok"], reply)
+                    self.assertIn("retry again", reply["error"])
+                    self.assertIsNone(self._live())
+                else:
+                    self._end_pointer()
+                landed = self._run(workflow.retry)
+                self.assertTrue(landed["ok"], landed)
+                self.assertEqual(self._live().version, 2)
+                # The receipt keeps the stake that it settled.
+                receipt = self.env.delivery.receipts()[landed["op_id"]]
+                self.assertEqual(receipt["expected_row_id"], row_id)
+
     def test_new_text_takes_the_next_version(self):
         for window in ("record_intent", "link_pointer"):
             for then in ("retry", "other text"):
@@ -1513,6 +1553,17 @@ class WireShapeTests(unittest.TestCase):
                          "0f1e0f1e" * 8)
 
 
+def _rival_stake(env):
+    """A local capture of other text stakes at this moment."""
+    other = prepare_document("notes", "run-notes", NOTE_V2)
+    return env.delivery.set_intent(
+        ref="knowledge:notes:run-notes", namespace="user:global", fields={
+            "target": "notes", "key": "run-notes", "digest": other.digest,
+            "locator": other.locator, "version": 4,
+            "expected_row_id": "local-row-3", "row_id": None,
+            "state": "staked", "op_id": None, "staked": True})
+
+
 class CaptureDrainTests(unittest.TestCase):
     """The capture-time best-effort flush uses the SHARED reconciliation:
     entries queued by EARLIER captures drain and reconcile too, and a
@@ -1615,7 +1666,6 @@ class CaptureDrainTests(unittest.TestCase):
         still runs, and has not touched the journal yet.  Its stake stays; the
         remote reply still tells what happened to its own op."""
         ref = "knowledge:notes:run-notes"
-        other = prepare_document("notes", "run-notes", NOTE_V2)
         for step, hub, status in (
                 ("mark", _UnsupportedHub(), "pending"),
                 ("enqueue", _PointerHub(), "applied"),
@@ -1638,14 +1688,7 @@ class CaptureDrainTests(unittest.TestCase):
                                  _stakes=stakes, **kwargs):
                     answer = _run(*args, **kwargs)
                     if not _stakes:
-                        _stakes.append(_env.delivery.set_intent(
-                            ref=ref, namespace="user:global", fields={
-                                "target": "notes", "key": "run-notes",
-                                "digest": other.digest,
-                                "locator": other.locator, "version": 4,
-                                "expected_row_id": "local-row-3",
-                                "row_id": None, "state": "staked",
-                                "op_id": None, "staked": True}))
+                        _stakes.append(_rival_stake(_env))
                     return answer
 
                 with mock.patch.object(owner, name, rival_stakes):
@@ -1660,6 +1703,35 @@ class CaptureDrainTests(unittest.TestCase):
                 self.assertEqual(result["ok"], status == "applied", result)
                 self.assertIn("another capture", result["warning"])
                 self.assertTrue(result["next_actions"])
+
+    def test_stake_taken_during_the_hub_read_refuses(self):
+        """#632: another capture stakes before this one does.  Nothing is
+        published over it, and this capture can be repeated."""
+        env = _Env()
+        hub = _PointerHub()
+        read = hub.knowledge_pointer
+        stakes = []
+
+        def rival_stakes(*args, **kwargs):
+            stakes.append(_rival_stake(env))
+            return read(*args, **kwargs)
+
+        def save():
+            return workflow.capture(
+                target_id="notes", logical_key="run-notes", text=NOTE_V1,
+                mode="remote", config=env.config(), journal=env.journal,
+                delivery=env.delivery, http=hub)
+
+        with mock.patch.object(hub, "knowledge_pointer", rival_stakes), \
+                self.assertRaisesRegex(workflow.WorkflowError, "repeat"):
+            save()
+        self.assertEqual(
+            env.delivery.get_intent("knowledge:notes:run-notes",
+                                    namespace="user:global"), stakes[0])
+        self.assertEqual([p for p in env.vault.rglob("*") if p.is_file()],
+                         [])
+        self.assertEqual(hub.ops_seen, [])
+        self.assertTrue(save()["ok"])
 
     def test_remote_capture_records_its_own_op(self):
         """The record of the command's own op is replaced at each step, also
