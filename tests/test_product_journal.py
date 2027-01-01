@@ -48,8 +48,9 @@ DRIVER_STOP = 9
 
 # action: [boundary, "edit", path, text], [boundary, "stop"],
 # [boundary, "fail"], [boundary, "intent", key, text] or [boundary, "rival",
-# arguments]: another command that stops just before its own link.  "name#2"
-# is the second time that the command reaches the boundary.
+# arguments]: another command that stops just before its own link; with
+# [..., path, text] an edit follows it.  "name#2" is the second time that the
+# command reaches the boundary.
 _DRIVER = r'''
 import json, os, runpy, sqlite3, subprocess, sys
 from pathlib import Path
@@ -84,7 +85,10 @@ def reach(boundary):
              json.dumps(["before-pointer", "stop"]), *action[2]],
             capture_output=True, timeout=120)
         assert proc.returncode == 9, proc.stderr
-        return
+        del action[1:3]
+        if not action[1:]:
+            return
+        action.insert(1, "edit")
     if action[1] == "intent":
         from knowledge import workflow
         note = documents.prepare_document("vault", action[2], action[3])
@@ -257,6 +261,12 @@ class _World:
         return [(e["seq"], e["state"], e["digest"]) for e in data["entries"]
                 if e["logical_key"] == key]
 
+    def intent(self, key: str) -> dict:
+        data = json.loads((self.root / "knowledge" / "delivery.json")
+                          .read_text(encoding="utf-8"))
+        return data["intents"]["%s|knowledge:%s:%s" % (
+            NAMESPACE, TARGET, key)]
+
     def state(self, key: str) -> dict:
         """The preview, which must not change one byte."""
         before = self.snapshot()
@@ -399,6 +409,8 @@ def _conflict_after(world: _World) -> None:
         _assert_conflict(
             reply, note={"locator": "%s/%s" % (key, path.name)}, expected=V1,
             found=EDIT, pending=V1, version=1, published=False)
+        # What the create found, not a fixed value.
+        assert reply.body["existed_match"] is (key == "same-text-resumed")
         assert path.read_bytes() == EDIT.encode("utf-8")
         os.replace(path, path.with_name("my-edit.md"))
         world.publish(key, V1, "noop")
@@ -944,20 +956,32 @@ def _rival_intent(world: _World) -> None:
     world.publish("rival", other)
 
 
-def _rival_capture(world: _World) -> None:
-    """Another capture ends the entry of a restore that is still running:
-    the restore must not mark the entry of the other text."""
-    key, other = "rival-capture", "text of another capture\n"
-    _withdrawn_note(world, key)
+def _rival_capture(world: _World, key: str, boundary: str, edit: bool,
+                   live: bool) -> None:
+    """Another capture ends the entry of a restore that is still running, and
+    stops before its own link.  Its entry and its stake must survive, also
+    when the restore is refused."""
+    other = "text of another capture\n"
+    path = world.path(world.publish(key, V1))
+    world.retire(key)
     reply = world.knowledge(
         "reconcile", key, "--confirm", world.state(key)["confirm"],
-        action=["before-pointer", "rival", [
+        action=[boundary, "rival", [
             "knowledge", "capture", "--target", TARGET, "--key", key,
-            "--content", other, "--json"]])
+            "--content", other, "--json"], *([str(path), EDIT] * edit)])
     assert world.journal(key)[-1][1:] == ("pointer_queued", _sha(other)), \
         "the other entry was marked"
-    assert reply.code == 0 and "warning" in reply.body, reply.out
-    assert world.pointer(key).full_sha256 == _sha(V1)
+    intent = world.intent(key)
+    assert (intent["digest"], intent["state"], intent["staked"],
+            intent["expected_row_id"]) == (
+                _sha(other), "staked", True, None), \
+        "the other stake was replaced by %r" % intent["state"]
+    assert (world.pointer(key) is not None) is live
+    if live:
+        assert reply.code == 0 and "warning" in reply.body, reply.out
+        assert world.pointer(key).full_sha256 == _sha(V1)
+    else:
+        assert reply.code == 2 and reply.body["ok"] is False, reply.out
 
 
 def test_restore():
@@ -971,7 +995,13 @@ def test_restore():
               in enumerate(_RESTORE_FAULTS)),
             ("late edit", lambda: _late_edit(world)),
             ("rival intent", lambda: _rival_intent(world)),
-            ("rival capture", lambda: _rival_capture(world)))
+            # The restore wins, loses after its stake, loses before its stake.
+            ("rival 1", lambda: _rival_capture(
+                world, "rival-1", "before-pointer", False, True)),
+            ("rival 2", lambda: _rival_capture(
+                world, "rival-2", "after-intent#1", True, False)),
+            ("rival 3", lambda: _rival_capture(
+                world, "rival-3", "after-entry", False, False)))
     finally:
         world.close()
 
