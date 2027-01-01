@@ -74,10 +74,12 @@ from storelib.inject import (INJECTION_LANES, INJECTION_MOMENTS,
                              select_and_budget_for_injection)
 from storelib.cross_encoder import cli_allowed as _ce_cli_allowed
 from storelib.recall import _declared_vec0_dim, reembed_embeddings
-from storelib.rekey import (MapError, apply_namespace_map, assert_store_schema_compatible,
+from storelib.rekey import (MapError, VectorRelinkRefused, apply_namespace_map,
+                            apply_vector_relink, assert_store_schema_compatible,
                             embedding_census, load_vec_extension,
                             load_vec_extension_if_available, open_readonly_store, parse_namespace_map,
-                            preview_namespace_map, structured_embedding_census)
+                            plan_vector_relink, preview_namespace_map,
+                            structured_embedding_census)
 from storelib.readonly import open_readonly as open_readonly_snapshot
 from storelib.schema import ALLOWED_SIGNALS, ALLOWED_TYPES, ALLOWED_TAINTS, CAPTURE_MODES, GLOBAL_NAMESPACE, STATE_EXPIRY_CLASSES, STORE_PATH, _acquire_open_lease, _acquire_writer_lease, assert_embedding_compatible, _prepare_store, _release_writer_lease, _wait_for_maintenance_clear, connect, _host as _schema_host, now_iso, SUPPORTED_SCHEMA_VERSION
 from storelib.sync import EXPORT_PACK_DEFAULT_GLOBAL_LIMIT, EXPORT_PACK_DEFAULT_MAX_BYTES, EXPORT_PACK_DEFAULT_MIN_CONFIDENCE, EXPORT_PACK_DEFAULT_PROJECT_LIMIT, cmd_export_jsonl, cmd_export_pack, cmd_ingest_jsonl, cmd_ingest_jsonl_strict
@@ -4178,6 +4180,9 @@ def _bounded_preview_page(conn, args, *, scopes=None, hybrid=None,
         }
         if diagnostics:
             scoped_arguments["diagnostics"] = True
+        unscoped_global_limit = getattr(args, "unscoped_global_limit", None)
+        if unscoped_global_limit is not None:
+            scoped_arguments["unscoped_global_limit"] = unscoped_global_limit
         if args.cmd == "recall":
             scoped_arguments["global_limit"] = min(
                 scoped_arguments["global_limit"], _BOUNDED_GLOBAL_CANDIDATE_LIMIT
@@ -4243,6 +4248,7 @@ def _bounded_preview_page(conn, args, *, scopes=None, hybrid=None,
                     _cross_ops_tokens=list(args.ops_token) or None,
                     _cross_explicit=args.include_cross_project,
                     _capture=capture, _ranking_now_epoch=ranking_time,
+                    unscoped_global_limit=unscoped_global_limit,
                 )
             finally:
                 for key, value in (("ZMEM_RECALL_REUSE", previous_reuse),):
@@ -4547,6 +4553,12 @@ def _build_parser(only: str | None = None):
     p_recall.add_argument("--global-limit", type=nonnegative_int, default=3,
                           help="max user:global rows when --include-global is set "
                                f"(default 3). No effect without --include-global.")
+    p_recall.add_argument("--unscoped-global-limit", type=nonnegative_int,
+                          default=None,
+                          help="max user:global rows inside --limit in a search "
+                               "of all namespaces (issue #769); requires "
+                               "--legacy-unscoped. The hub passes it. Default: "
+                               "no such bound.")
     p_recall.add_argument("--min-confidence", type=float, default=None,
                           help="SQL confidence floor (PR #190 review PRR-006): "
                                "drop rows below this confidence before scoring. "
@@ -5519,7 +5531,14 @@ def _build_parser(only: str | None = None):
     p_reembed.add_argument("--json", action="store_true",
                            help="structured census with categories, examples, generation, and legacy totals; "
                                 "snapshot unavailable returns status unavailable and exit 2 "
-                                "(requires --check)")
+                                "(requires --check or --relink)")
+    p_reembed.add_argument("--relink", action="store_true",
+                           help="plan, as JSON, which missing index keys the "
+                                "vectors in the store can restore without a "
+                                "model; writes nothing without --token")
+    p_reembed.add_argument("--token", default=None,
+                           help="with --relink: the token of the exact plan to "
+                                "apply once, after a verified snapshot")
 
 
     p_consolidate = _add_parser("consolidate", help="merge near-duplicate memories")
@@ -6804,6 +6823,11 @@ def main(*, lean: bool = False):
             p_recall.error("--diagnostics requires --json")
         if args.for_injection:
             p_recall.error("--diagnostics is unavailable for injection recall")
+    if (args.cmd == "recall" and args.unscoped_global_limit is not None
+            and (not args.legacy_unscoped or args.namespace
+                 or args.for_injection or args.explain)):
+        p_recall.error("--unscoped-global-limit requires --legacy-unscoped and "
+                       "no --namespace, --for-injection or --explain")
     conditional_update = args.cmd == "update" and (
         args.expected_revision is not None or args.operation_id is not None
     )
@@ -6891,8 +6915,14 @@ def main(*, lean: bool = False):
                            or args.profile is not None or args.batch_supplied):
             ap.error("reembed: --check is exclusive with --all, --dry-run, "
                      "--confirm, --profile, and --batch")
-        if getattr(args, "json", False) and not args.check:
-            ap.error("reembed: --json requires --check")
+        if args.relink and (args.check or args.all or args.dry_run or args.confirm
+                            or args.profile is not None or args.batch_supplied):
+            ap.error("reembed: --relink is exclusive with --check, --all, "
+                     "--dry-run, --confirm, --profile, and --batch")
+        if args.token is not None and not args.relink:
+            ap.error("reembed: --token requires --relink")
+        if getattr(args, "json", False) and not (args.check or args.relink):
+            ap.error("reembed: --json requires --check or --relink")
 
     if args.cmd == "rekey-namespace" and args.map_path is not None:
         if args.dry_run == args.confirm:
@@ -7203,6 +7233,42 @@ def main(*, lean: bool = False):
                 check_conn.close()
             if check_handle is not None:
                 check_handle.close()
+
+    # Early like --check, because the shared open can migrate, rekey
+    # or create the index before the plan is read or the snapshot is made.
+    if args.cmd == "reembed" and args.relink:
+        from storelib.pure_read import _require_migrated
+
+        relink_lease = None
+        relink_conn = None
+        try:
+            if _schema_host is not None:
+                _schema_host.assert_local_fs(STORE_PATH.resolve().parent)
+            if args.token is None:
+                relink_conn = open_readonly_snapshot(
+                    STORE_PATH, pin_snapshot=True, copy_quiet_wal=True)
+            else:
+                relink_lease = _acquire_writer_lease("reembed")
+                relink_conn = _connect_existing_store()
+            assert_store_schema_compatible(relink_conn, STORE_PATH)
+            _require_migrated(relink_conn)
+            load_vec_extension_if_available(relink_conn)
+            if args.token is None:
+                relink_conn.execute("BEGIN")
+                answer = plan_vector_relink(relink_conn, STORE_PATH)
+            else:
+                answer = apply_vector_relink(relink_conn, STORE_PATH, args.token)
+            relink_code = 0
+        except VectorRelinkRefused as exc:
+            answer, relink_code = {"status": "refused", "reason": str(exc)}, 1
+        except (RuntimeError, OSError, ValueError, sqlite3.Error) as exc:
+            answer, relink_code = {"status": "unavailable", "reason": str(exc)}, 2
+        finally:
+            if relink_conn is not None:
+                relink_conn.close()
+            _release_writer_lease(relink_lease)
+        print(json.dumps(answer, sort_keys=True, separators=(",", ":")))
+        sys.exit(relink_code)
 
     if args.cmd == "fts-maintenance":
         if not getattr(args, "json", False):
@@ -9327,7 +9393,8 @@ def main(*, lean: bool = False):
                     include_cross_project=effective_cross_project,
                     _cross_moment=args.moment,
                     _cross_ops_tokens=list(args.ops_token) or None,
-                    _cross_explicit=args.include_cross_project)
+                    _cross_explicit=args.include_cross_project,
+                    unscoped_global_limit=args.unscoped_global_limit)
         elif args.cmd == "recent":
             if args.for_injection and args.json and args.session_id:
                 _park_delegation_prompt(args)

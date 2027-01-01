@@ -109,7 +109,7 @@ def _resolve_token(args: argparse.Namespace) -> str:
 
 
 class UnsupportedPrefetchBounds(RuntimeError):
-    """The configured hub did not advertise the requested prefetch fields."""
+    """The hub did not advertise the requested prefetch or recall fields."""
     prefetch_bounds_unsupported = True
 
 
@@ -118,6 +118,12 @@ class UnsupportedPrefetchBounds(RuntimeError):
 # prevents a malicious or broken cursor from extending a passive hook's
 # network work beyond its transport deadline.
 _MAX_PREFETCH_SCHEMA_PAGES = 8
+# Optional fields that an older hub does not list and would silently ignore.
+_PROBED_FIELDS = {
+    "prefetch": {"limit", "global_limit", "budget_tokens"},
+    "recall": {"global_limit"},  # issue #769
+    "recall_preview": {"global_limit"},
+}
 
 
 async def _call(url: str, token: str, tool: str, arguments: dict, *,
@@ -132,31 +138,31 @@ async def _call(url: str, token: str, tool: str, arguments: dict, *,
     async with streamablehttp_client(url, headers=headers) as (read, write, _):
         async with ClientSession(read, write) as session:
             await session.initialize()
-            requested = {"limit", "global_limit", "budget_tokens"}.intersection(arguments)
+            requested = _PROBED_FIELDS.get(tool, set()).intersection(arguments)
             wants_reservation = arguments.get("reserve") is True
             if wants_reservation:
                 requested.add("reserve")
             supported = True
-            if tool == "prefetch" and requested:
+            if tool in _PROBED_FIELDS and requested:
                 # Some older hubs silently discard unknown fields. Require both
                 # the reserve field and the ACK tool before selecting anything.
                 cursor = None
                 seen_cursors: set[object] = set()
-                found_prefetch = False
+                found_tool = False
                 found_ack = not wants_reservation
                 for _ in range(_MAX_PREFETCH_SCHEMA_PAGES):
                     page = await session.list_tools(cursor=cursor)
                     for candidate in page.tools:
-                        if candidate.name == "prefetch":
+                        if candidate.name == tool:
                             schema = candidate.inputSchema
                             properties = schema.get("properties", {}) if isinstance(schema, dict) else {}
                             if not isinstance(properties, dict) or not requested.issubset(properties):
                                 supported = False
                                 break
-                            found_prefetch = True
+                            found_tool = True
                         elif candidate.name == "prefetch_ack":
                             found_ack = True
-                    if not supported or (found_prefetch and found_ack):
+                    if not supported or (found_tool and found_ack):
                         break
                     next_cursor = getattr(page, "nextCursor", None)
                     if (not isinstance(next_cursor, str) or not next_cursor
@@ -167,7 +173,7 @@ async def _call(url: str, token: str, tool: str, arguments: dict, *,
                     cursor = next_cursor
                 else:
                     supported = False
-                supported = supported and found_prefetch and found_ack
+                supported = supported and found_tool and found_ack
             if supported:
                 if deadline_at_dispatch is not None:
                     arguments = {**arguments, "deadline_ms": deadline_at_dispatch()}
