@@ -260,6 +260,26 @@ class QueueCustodyEdgesTest(unittest.TestCase):
         self.assertEqual([row["op_id"] for row in opqueue.read_journal(
             opqueue.refused_journal_path("local", env), env)], [refused])
 
+    def test_a_windows_path_that_a_shell_expands_gets_no_command(self):
+        # cmd expands %NAME%; PowerShell expands $NAME, ` and [x].
+        record = {"op_id": "new", "status": "rejected", "refused_at": 1.0}
+        for name in ("plain folder", "a%TEMP%b", "a$HOME", "a`n", "a!b!", "a[b]"):
+            with self.subTest(name):
+                journal = self.root / name / "ops-local.refused.jsonl"
+                journal.parent.mkdir()
+                journal.write_text('{"op_id": "old"}\n' + "x" * 200, encoding="utf-8")
+                with (mock.patch.object(opqueue.os, "name", "nt"),
+                      self.assertRaises(opqueue.QueueOverflowError) as caught):
+                    opqueue._archive_refusals(journal, [record], 200)
+                message = str(caught.exception)
+                self.assertIn(str(journal), message)
+                self.assertRegex(message, r"\.old")
+                if name == "plain folder":
+                    self.assertIn(f'run: move "{journal}" "', message)
+                else:
+                    self.assertNotIn("run:", message)
+                    self.assertIn(f"rename {journal} to ", message)
+
     def test_late_terminal_receipt_clears_only_its_known_expiry(self):
         old = self.enqueue("will be expired")
         self.age_rows({old["op_id"]})

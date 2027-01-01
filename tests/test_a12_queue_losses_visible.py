@@ -436,6 +436,40 @@ class FullExpiredJournalTest(LossesVisibleBase):
                     self.assertLessEqual(
                         journal_size_after_enqueue(lines, limit), limit)
 
+    def test_a_torn_last_line_stays_when_no_append_follows(self):
+        # PR #800: only an append puts a newline after the torn line. Here the
+        # new journal has exactly the size of the limit.
+        now = 1790000000.5
+        recent = json.dumps({"op_id": "recent", "expired_at": now,
+                             "pad": "p" * 1200})
+        staged = json.dumps({"op_id": "pending", "expired_at": now})
+        torn = '{"op_id": "torn'
+        count = json.dumps({"removed_records": 2})
+        queued = json.dumps({
+            "op_id": "pending", "op": "add", "args": {}, "client_seq": 1,
+            "status": "pending", "enqueued_at": now - 8 * 86400.0}) + "\n"
+        cases = {
+            "nothing expires": ("", [
+                count, json.dumps({"op_id": "aged", "expired_at": 1}), recent,
+                "", torn]),
+            "a retry of a prune": (queued, [count, recent, staged, "", torn]),
+        }
+        self._queue_path().parent.mkdir(parents=True, exist_ok=True)
+        for name, (queue, lines) in cases.items():
+            def journal_after_enqueue(limit):
+                self._queue_path().write_text(queue, encoding="utf-8")
+                self.journal.write_text("\n".join(lines), encoding="utf-8")
+                env = {**self.env, "ZMEM_OPQUEUE_MAX_BYTES": str(limit)}
+                with mock.patch.object(self.opqueue.time, "time", return_value=now):
+                    self.opqueue.enqueue("local", "add", {"content": "new"}, env=env)
+                return self.journal.read_bytes()
+
+            with self.subTest(name):
+                whole = journal_after_enqueue(100000)
+                self.assertTrue(whole.endswith(torn.encode("ascii")), whole)
+                self.assertNotIn(b"aged", whole)
+                self.assertEqual(journal_after_enqueue(len(whole)), whole)
+
     def _write_aged_journal(self, *ages):
         self.journal.parent.mkdir(parents=True, exist_ok=True)
         self.journal.write_text("".join(json.dumps({
@@ -642,6 +676,11 @@ def test_a_full_journal_does_not_refuse_an_enqueue():
 def test_a_torn_last_line_near_the_limit_does_not_refuse_an_enqueue():
     _run_one(FullExpiredJournalTest,
              "test_a_torn_last_line_near_the_limit_does_not_refuse_an_enqueue")
+
+
+def test_a_torn_last_line_stays_when_no_append_follows():
+    _run_one(FullExpiredJournalTest,
+             "test_a_torn_last_line_stays_when_no_append_follows")
 
 
 def test_an_aged_record_is_removed_and_stays_counted():

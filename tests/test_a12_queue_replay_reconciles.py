@@ -838,17 +838,26 @@ def test_a_renewal_retires_the_procedure_of_a_neighbour():
 
 def test_a_replayed_capture_backlog_retires_the_procedure_of_a_neighbour():
     from storelib import capture_backlog, capture_write, cli, write
+    from storelib.prepared_embedding import VectorPreparationUnavailable
 
-    def write_row(conn, _op_id, payload, _target, inference_lease=None):
-        return write.add_memory(conn, **payload)
-
-    payload = {"namespace": "project:alpha", "type_": "lesson",
-               "content": SIMILAR, "tags": "rollout"}
     with _store() as store:
-        with patch.object(capture_write, "apply", write_row), patch.object(
-                capture_backlog, "replay",
-                lambda conn, apply_one, limit: apply_one(conn, "id", payload, None)):
-            cli._run_capture_replay(store.conn)
+        # A busy model sends an automatic capture to the real backlog.
+        with patch.object(write, "prepare_embedding",
+                          side_effect=VectorPreparationUnavailable("busy")):
+            try:
+                write.add_memory(
+                    store.conn, namespace="project:alpha", type_="lesson",
+                    content=SIMILAR, tags="rollout", capture_mode="auto",
+                    _capture_op_id=str(uuid.uuid4()))
+            except capture_write.QueuedCapture:
+                pass
+            else:
+                raise AssertionError("the capture did not enter the backlog")
+        assert store.installed.exists()
+        result = cli._run_capture_replay(store.conn)
+        assert (result["ok"], result["applied"]) == (True, 1), result
+        counts = capture_backlog.status(store.conn)["counts"]
+        assert (counts["pending"], counts["applied"]) == (0, 1), counts
         _assert_only_tags_changed(store)
         assert not store.installed.exists()
 

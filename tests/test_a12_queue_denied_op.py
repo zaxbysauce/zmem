@@ -602,6 +602,39 @@ class UnstorableIdTest(_HubGuardBase):
             self.assertEqual(self._contents(), {"a12 the other op"})
         self._in_each_mode(check)
 
+    def test_a_pointer_identity_that_is_not_utf8_is_refused(self):
+        sys.path.insert(0, str(SCRIPTS_DIR))
+        from knowledge.documents import version_locator
+        digest = "ab12cd34" * 8
+        args = {"namespace": _ALLOWED_NS, "target": "notes", "key": "guides/deploy",
+                "version": 1, "locator": version_locator("guides/deploy", digest),
+                "fullhash": [digest[i:i + 8] for i in range(0, 64, 8)],
+                "summary": "a12 pointer", "date": None, "expected_row_id": None}
+        fields = ("namespace", "target", "key", "locator", "expected_row_id")
+
+        def check(apply_ops):
+            receipts = self._call(apply_ops, *(
+                {"op_id": field, "op": "knowledge_link",
+                 "args": {**args, field: f"{args[field] or 'row'}\ud800"}}
+                for field in fields), self._add("good", "a12 good id"))
+            by_id = {r["op_id"]: r for r in receipts}
+            self.assertEqual(by_id["good"]["status"], "committed")
+            for index, field in enumerate(fields):
+                with self.subTest(field=field):
+                    self.assertEqual(
+                        (by_id[field]["status"], by_id[field]["error"]),
+                        ("rejected", "bad_op"))
+                    self.assertIn(f"ops[{index}]", by_id[field].get("detail") or "")
+            self.assertEqual(self._contents(), {"a12 good id"})
+        self._in_each_mode(check)
+
+    def test_the_answer_does_not_repeat_an_op_kind_that_is_not_utf8(self):
+        def check(apply_ops):
+            [receipt] = self._call(
+                apply_ops, {**self._add("x\ud800", "a12 bad kind"), "op": "add\ud800"})
+            self.assertEqual((receipt["op"], receipt["error"]), (None, "bad_op"))
+        self._in_each_mode(check)
+
 
 def _run_one(case, name):
     """Run one unittest check under the published module-level pytest name
@@ -620,6 +653,14 @@ def test_an_op_id_that_is_not_utf8_is_refused():
 def test_a_reference_that_is_not_utf8_reaches_no_other_op():
     _run_one(UnstorableIdTest,
              "test_a_reference_that_is_not_utf8_reaches_no_other_op")
+
+def test_a_pointer_identity_that_is_not_utf8_is_refused():
+    _run_one(UnstorableIdTest,
+             "test_a_pointer_identity_that_is_not_utf8_is_refused")
+
+def test_the_answer_does_not_repeat_an_op_kind_that_is_not_utf8():
+    _run_one(UnstorableIdTest,
+             "test_the_answer_does_not_repeat_an_op_kind_that_is_not_utf8")
 
 def test_map_mode_denies_per_op():
     _run_one(MapModeDeniesPerOpTest, "test_map_mode_denies_per_op")
