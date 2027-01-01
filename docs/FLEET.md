@@ -685,15 +685,25 @@ actually assigned. An op of an earlier batch is found in `applied_ops` (issue
 
 - Only a committed op of the same principal is found. An op of another
   principal answers as an unknown ID (`target_missing` or `blocked`).
-- An ID that is the ID of a memory always means that memory.
+- All callers without a principal map (legacy tokens, the local CLI) share one
+  scope in `applied_ops`, the empty principal. One of them can name an op of
+  another. The namespace check still refuses a memory outside its namespaces.
+- The engine looks for an ID in this order: the ops of the same batch, the
+  memories, the ops of earlier batches.
 - The namespace and capability checks run on the memory that was found.
 - A dependency that is not committed gives `blocked`, and the queue entry is
   retired with that receipt. It stays in the queue only while its dependency
-  waits for a vector. So give `depends_on` too when `id_or_dep` names an op:
-  without it, such an op gets `target_missing` and is not sent again. The queue
-  also needs it when the named op has left the queue: a target that looks like
-  a secret (32 hex characters) is masked, unless it is the ID in `depends_on`
-  or the ID of an op that is still in the queue.
+  waits for a vector.
+- An op that names another op only in `id_or_dep` does not wait for it. When the
+  named op is not committed, it gets `target_missing` and is not sent again.
+- The queue masks a target that looks like a secret, and an op ID (32 hex
+  characters) does. It keeps the ID of an op that is still in the queue file, and
+  the ID in `depends_on`. A masked target gets `target_missing`.
+- `ops-enqueue` has no option for `depends_on`. So it can name only an op that is
+  still in the queue file, and the new op does not wait for that op. Only a
+  caller of `opqueue.enqueue` can give `depends_on`.
+- A `depends_on` that is not an op ID (damaged queue file) is refused with
+  `invalid_operation`. The ops that depend on that op are `blocked`.
 - A hub without this change finds only the ops of the same batch.
 
 Capabilities (#281's deferred enforcement): `update`/`supersede`/

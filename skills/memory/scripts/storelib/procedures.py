@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import sqlite3
 import sys
@@ -878,6 +879,47 @@ def inventory_installed_procedures(
                 }
             )
     return records
+
+
+_PROMOTED_FROM = re.compile(r"Promoted from zmem lesson `([^`\n]+)`")
+
+
+def promoted_skills_to_check(
+    conn: sqlite3.Connection, skills_dirs: Iterable[Path]
+) -> tuple[list[str], list[str]]:
+    """The skills that ``promote`` installed and that can hold an old text.
+
+    They have no manifest, so a reconcile cannot move them (issue #772). Returns
+    the paths of those whose source memory is superseded or missing, and the
+    paths that do not say which memory they came from. Read only."""
+    outdated: list[str] = []
+    unchecked: list[str] = []
+    for root in skills_dirs:
+        try:
+            children = sorted(Path(root).iterdir(), key=lambda item: item.name)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError:
+            unchecked.append(str(root))
+            continue
+        for child in children:
+            if not child.name.startswith("zmem-") or _read_manifest(child) is not None:
+                continue
+            try:
+                text = _read_bounded(child / SKILL_NAME, 131072).decode("utf-8", "replace")
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            except (OSError, ProcedureError):
+                text = ""
+            # The text of the memory can quote this line too, so check each ID.
+            ids = set(_PROMOTED_FROM.findall(text))
+            if not ids:
+                unchecked.append(str(child))
+            elif any(conn.execute(
+                    "SELECT 1 FROM memory WHERE id=? AND superseded_at IS NULL",
+                    (memory_id,)).fetchone() is None for memory_id in ids):
+                outdated.append(str(child))
+    return outdated, unchecked
 
 
 def _matches_installation(path: Path, recorded: sqlite3.Row | tuple) -> bool:

@@ -587,6 +587,13 @@ def deliverable(value: Any) -> bool:
     return True
 
 
+def valid_dependency(value: Any) -> bool:
+    """False for a ``depends_on`` that is not an operation ID. Without this check
+    an operation could be applied before its dependency (issue #772)."""
+    return value is None or (
+        isinstance(value, str) and value != "" and deliverable(value))
+
+
 def _sent_size(entry: Mapping[str, Any]) -> int:
     """The bytes of an entry as the hub gives it to apply-ops: one UTF-8 line.
     Its form in the request is not larger."""
@@ -613,7 +620,8 @@ def _refuse_undeliverable(principal: str, entries: list[dict[str, Any]],
         if isinstance(args, Mapping) and _namespace_has_credential(args):
             receipts[op_id] = {"op_id": op_id, "status": "rejected",
                                "error": NAMESPACE_SECRET_LIKE}
-        elif not deliverable({k: entry.get(k) for k in _OP_FIELDS}):
+        elif (not valid_dependency(dependency)
+              or not deliverable({k: entry.get(k) for k in _OP_FIELDS})):
             receipts[op_id] = {"op_id": op_id, "status": "rejected",
                                "error": "invalid_operation"}
         elif _sent_size(entry) > FLUSH_MAX_BYTES:
@@ -915,6 +923,12 @@ def flush(principal: str, http, env=None,
                             queue_ids)
                     seen.add(dependency)
                     ancestor = entries_by_id.get(dependency)
+                    if (ancestor is not None
+                            and ancestor.get("status") in REFUSAL_STATUSES):
+                        # Refused in a flush that broke off before this row. The
+                        # hub now blocks the row; an error here would stop the
+                        # whole queue each time (issue #772).
+                        break
                     if ancestor is None or ancestor.get("status") not in (
                             "pending", "committed", "duplicate"):
                         return _with_expired_total(
@@ -945,7 +959,9 @@ def flush(principal: str, http, env=None,
                         {"ok": False, "error": "dependency_replay_too_large"},
                         queue_ids)
                 # Too large with its ancestors, so send the row alone. The hub
-                # finds a committed ancestor in its ledger (issue #772).
+                # finds a committed ancestor in its ledger (issue #772). An
+                # ancestor that is still pending was sent before this row and
+                # waits for a vector: ``mark_receipts`` then keeps both.
                 additions, added_bytes = [row], _sent_size(row)
             chunk_bytes += added_bytes
             for entry in additions:

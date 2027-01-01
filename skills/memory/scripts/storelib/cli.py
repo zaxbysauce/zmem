@@ -1413,8 +1413,9 @@ def _flush_chunks(lines: list[str], max_ops: int):
 def _cmd_ops_flush(conn, args) -> int:
     """Apply pending queued operations to the LOCAL store in apply-ops
     batches within its count and size limits, and mark each chunk's receipts
-    (issue #374, #705, #768). An operation that is above the size limit alone
-    is refused, so it does not block the others. A failing chunk keeps the
+    (issue #374, #705, #768). An operation that is above the size limit alone,
+    or whose dependency is damaged, is refused, so it does not block the others;
+    the engine blocks the operations that depend on it. A failing chunk keeps the
     earlier chunks' receipts marked and leaves the rest pending; the aggregate
     JSON carries ``ok: false`` and exit is 1. ``expired_total`` (issue #703) reports
     the durable expired-journal rows no longer pending."""
@@ -1434,23 +1435,36 @@ def _cmd_ops_flush(conn, args) -> int:
     store_py = Path(__file__).resolve().parents[1] / "store.py"
     import subprocess as _sp
     flush_started = time.monotonic()
-    lines = [_json.dumps({
-        "op_id": e.get("op_id"), "op": e.get("op"), "args": e.get("args", {}),
-        # A damaged value would make apply-ops refuse the whole input.
-        **({"depends_on": e["depends_on"]}
-           if isinstance(e.get("depends_on"), str) else {})}) for e in pending]
-    all_receipts: list = [
-        {"op_id": e.get("op_id"), "op": e.get("op"), "status": "rejected",
-         "canonical_id": None, "deduped": False, "error": "operation_too_large"}
-        for e, line in zip(pending, lines)
-        if len(line) > APPLY_OPS_MAX_INPUT_BYTES]
-    if all_receipts:
+    lines: list[str] = []
+    all_receipts: list = []
+    too_large = 0
+    for entry in pending:
+        dependency = entry.get("depends_on")
+        line = _json.dumps({
+            "op_id": entry.get("op_id"), "op": entry.get("op"),
+            "args": entry.get("args", {}),
+            **({} if dependency is None else {"depends_on": dependency})})
+        if not _opqueue.valid_dependency(dependency):
+            error = "invalid_operation"
+        elif len(line) > APPLY_OPS_MAX_INPUT_BYTES:
+            error = "operation_too_large"
+            too_large += 1
+        else:
+            lines.append(line)
+            continue
+        all_receipts.append({
+            "op_id": entry.get("op_id"), "op": entry.get("op"),
+            "status": "rejected", "canonical_id": None, "deduped": False,
+            "error": error})
+    if too_large:
         print("[zmem] ops-flush: %d operation(s) above the %d byte limit of "
-              "apply-ops refused" % (len(all_receipts), APPLY_OPS_MAX_INPUT_BYTES),
+              "apply-ops refused" % (too_large, APPLY_OPS_MAX_INPUT_BYTES),
               file=sys.stderr)
+    if len(all_receipts) > too_large:
+        print("[zmem] ops-flush: %d operation(s) with a damaged depends_on "
+              "refused" % (len(all_receipts) - too_large), file=sys.stderr)
+    if all_receipts:
         _opqueue.mark_receipts("local", all_receipts, env)
-        lines = [line for line in lines
-                 if len(line) <= APPLY_OPS_MAX_INPUT_BYTES]
     ok = True
     for chunk_index, chunk in enumerate(
             _flush_chunks(lines, _opqueue.FLUSH_CHUNK), start=1):
@@ -7069,9 +7083,8 @@ def main(*, lean: bool = False):
                 # Every installed procedure, not only those of the rows above:
                 # a second run changes no row, and a procedure that failed in
                 # the first one can still be active (issue #772).
-                retired, problem = procedure_cli.reconcile_after_rescan(scan_conn)
-                if problem:
-                    result["procedure_retirement_error"] = problem
+                retired, fields = procedure_cli.reconcile_after_rescan(scan_conn)
+                result.update(fields)
             # Exactly one compact JSON line, LF-terminated at the byte level:
             # a Windows text-mode print() would translate the newline to
             # CRLF and break the byte contract (issue #181 AC1).
