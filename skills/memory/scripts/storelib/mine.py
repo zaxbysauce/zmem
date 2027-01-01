@@ -2657,14 +2657,12 @@ def cmd_promote_store(conn: sqlite3.Connection, *, from_path: str,
                 r[0] for r in conn.execute("SELECT id FROM memory")}
             for _r in conn.execute(
                     "SELECT id, namespace, content_norm, tags, type, "
-                    f"source_ref, {pattern_column} AS path_pattern FROM memory "
-                    "WHERE superseded_at IS NULL"):
+                    "source_ref FROM memory WHERE superseded_at IS NULL"):
                 dry_live_model[_r["id"]] = {
                     "namespace": _r["namespace"],
                     "content_norm": _r["content_norm"],
                     "tags": _r["tags"], "type": _r["type"],
-                    "source_ref": _r["source_ref"],
-                    "path_pattern": _r["path_pattern"], "simulated": False}
+                    "source_ref": _r["source_ref"], "simulated": False}
         except sqlite3.Error:
             dry_skip_ids = set(dry_live_model)
 
@@ -2673,7 +2671,8 @@ def cmd_promote_store(conn: sqlite3.Connection, *, from_path: str,
             order: destination-original rows (rowid-ascending, bounded by
             SUBJECT_MAX_EXACT_CANDIDATES, pointer-excluded, #376 subject
             fall-through) before earlier simulated landings (insertion
-            order). Pointer-rows never fold (identity-bearing)."""
+            order). Pointer-rows never fold (identity-bearing), and rows with
+            different path patterns never merge."""
             from storelib import subject as _subject
             from storelib.write import (SUBJECT_MAX_EXACT_CANDIDATES,
                                         _has_knowledge_prefix)
@@ -2685,9 +2684,10 @@ def cmd_promote_store(conn: sqlite3.Connection, *, from_path: str,
                     "AND superseded_at IS NULL "
                     "AND (source_ref IS NULL OR source_ref NOT LIKE "
                     "'knowledge:%') "
+                    f"AND {pattern_column}=? "
                     f"{_DURABLE_KEEPER_FILTER if durable_only else ''}"
                     " ORDER BY rowid LIMIT ?",
-                    (validated["namespace"], norm,
+                    (validated["namespace"], norm, validated.get("path_pattern", ""),
                      SUBJECT_MAX_EXACT_CANDIDATES + repair_count))
                 admitted_count = 0
                 for _r in _rows:
@@ -2709,6 +2709,7 @@ def cmd_promote_store(conn: sqlite3.Connection, *, from_path: str,
                     continue
                 if (_k["namespace"] != validated["namespace"]
                         or _k["content_norm"] != norm
+                        or _k["path_pattern"] != validated.get("path_pattern", "")
                         or (durable_only and _k["expiring"])
                         or _has_knowledge_prefix(_k["source_ref"])):
                     continue
@@ -2785,11 +2786,6 @@ def cmd_promote_store(conn: sqlite3.Connection, *, from_path: str,
                 _fold = _dry_exact_keeper(
                     validated, _norm, durable_only=has_expiry_table and pair is None,
                 )
-            # Like _ingest_row: rows with different patterns never merge.
-            _pattern = validated.get("path_pattern", "")
-            if _fold is not None and _pattern != (
-                    dry_live_model.get(_fold, {}).get("path_pattern", "")):
-                _fold = None
             if _fold is not None:
                 tallies["would_dedup"] = \
                     tallies.get("would_dedup", 0) + 1
@@ -2802,7 +2798,7 @@ def cmd_promote_store(conn: sqlite3.Connection, *, from_path: str,
                 "tags": validated.get("tags"),
                 "type": validated.get("type"),
                 "source_ref": validated.get("source_ref"),
-                "path_pattern": _pattern,
+                "path_pattern": validated.get("path_pattern", ""),
                 "expiring": has_expiry_table and pair is not None,
                 "simulated": True}
             continue

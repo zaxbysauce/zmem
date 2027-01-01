@@ -651,6 +651,15 @@ def test_folds():
         said = box.ok("update", "--id", moved, "--content", RULE, *flags)
         assert sorted(p for _, p in _live(box)) == left, (start, flags, _live(box))
         assert ("update fold skipped" in said) == (len(left) == 2), said
+    # With both rows there, an update finds the one with its own pattern.
+    for here in ([None, FOLDER], [FOLDER, None]):
+        for start in here:
+            box = Box()
+            both = [(box.add(RULE, pattern), pattern or "") for pattern in here]
+            moved = box.add(FIVE[0], start)
+            said = box.ok("update", "--id", moved, "--content", RULE)
+            assert sorted(_live(box)) == sorted(both), (here, start, _live(box))
+            assert "update fold skipped" not in said, said
     # An add does not replace a row, so a repeated one stores no copy.
     box = Box()
     keeper = box.add(RULE, FOLDER)
@@ -730,6 +739,12 @@ def test_import():
     assert _import(box, rows).returncode == 0
     assert sorted(_live(box)) == sorted([(local, FOLDER), (rule, "")])
     assert _import(box, rows).returncode == 0 and len(_live(box)) == 2
+    # With both rows there, an import finds the one with its own pattern.
+    for here in ([None, FOLDER], [FOLDER, None]):
+        box = Box()
+        both = [(box.add(RULE, pattern), pattern or "") for pattern in here]
+        assert _import(box, rows).returncode == 0
+        assert sorted(_live(box)) == sorted(both), (here, _live(box))
     # Without a pattern on either side the import folds as before.
     box = Box()
     local = box.add(RULE)
@@ -808,7 +823,10 @@ def test_promote_dry_run():
     for here, there, added in (([None], [FOLDER], 1), ([FOLDER], [FOLDER], 0),
                                ([None], [None], 0), ([FOLDER], [None], 1),
                                ([], [FOLDER, "db/**"], 2), ([], [None, FOLDER], 2),
-                               ([], [FOLDER, FOLDER], 1)):
+                               ([], [FOLDER, FOLDER], 1),
+                               ([None, FOLDER], [FOLDER, None], 0),
+                               ([FOLDER, None], [FOLDER, None], 0),
+                               ([FOLDER, None], ["db/**"], 1)):
         source, target = Box(), Box()
         for pattern in there:
             source.add(RULE, pattern)

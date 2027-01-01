@@ -2252,10 +2252,18 @@ def _ingest_row(conn: sqlite3.Connection, obj: dict, *, allow_tombstones: bool,
         if existing and conn.execute(
                 "SELECT path_pattern FROM memory WHERE id=?",
                 (existing["id"],)).fetchone()[0] != path_pattern:
-            print(f"[zmem] ingest-jsonl: dedup skipped for row {mid}: "
-                  f"{existing['id']} has another path pattern; stored as "
-                  "its own row", file=sys.stderr)
-            existing = None
+            from storelib.write import _equal_row_with_pattern
+            twin = _equal_row_with_pattern(
+                conn, namespace=namespace, mid=mid, content=content, tags=tags,
+                type_=type_, pattern=path_pattern,
+                durable_only=durable_keeper_only)
+            if twin:
+                existing = {"id": twin}
+            else:
+                print(f"[zmem] ingest-jsonl: dedup skipped for row {mid}: "
+                      f"{existing['id']} has another path pattern; stored as "
+                      "its own row", file=sys.stderr)
+                existing = None
         if existing:
             report_left_out_tags(_merge_on_dedup(
                 conn, existing["id"], confidence, signal, tags, now=tx_now), existing["id"])

@@ -2748,6 +2748,31 @@ SUBJECT_MAX_EXACT_CANDIDATES = 32
 _SIGNAL_RANK = {"test": 5, "compile": 4, "lint": 3, "reviewer": 2, "user": 2, "none": 1}
 
 
+def _equal_row_with_pattern(conn, *, namespace: str, mid: str, content: str, tags,
+                            type_, pattern: str, durable_only: bool) -> str | None:
+    """A live row with equal text and this path pattern, or None (#738).
+
+    The usual search for a keeper does not read patterns. Of two rows with equal
+    text it can give the one with another pattern.
+    """
+    from storelib.consolidate import dedup_polarity_conflict
+
+    rows = conn.execute(
+        "SELECT id, content, tags, type FROM memory "
+        "WHERE namespace=? AND content_norm=? AND path_pattern=? "
+        "AND superseded_at IS NULL AND id<>? "
+        "AND (source_ref IS NULL OR source_ref NOT LIKE 'knowledge:%') "
+        f"{_DURABLE_KEEPER_FILTER if durable_only else ''}"
+        "ORDER BY rowid LIMIT ?",
+        (namespace, _normalize_content(content), pattern, mid,
+         SUBJECT_MAX_EXACT_CANDIDATES)).fetchall()
+    admitted = _subject_admit([(row, 1.0) for row in rows], tags, type_,
+                              emit=False, content=content)
+    if not admitted or dedup_polarity_conflict(conn, admitted[0][0]["id"], content):
+        return None
+    return admitted[0][0]["id"]
+
+
 def _subject_admit(ranked, tags, type_, emit: bool = True,
                    content: str | None = None):
     """Issue #376: filter ranked ``(row, sim)`` candidates by task-subject
@@ -3744,9 +3769,16 @@ def update_memory(
         if existing and conn.execute(
                 "SELECT path_pattern FROM memory WHERE id=?",
                 (existing["id"],)).fetchone()[0] != pattern_eff:
-            print(f"[zmem] update fold skipped: {existing['id']} has another "
-                  "path pattern than this update; rows stay separate")
-            existing = None
+            twin = _equal_row_with_pattern(
+                conn, namespace=ns, mid=mid, content=content_eff, tags=tags_eff,
+                type_=type_eff, pattern=pattern_eff,
+                durable_only=durable_keeper_only)
+            if twin:
+                existing, dedup_sim, fold_is_exact = {"id": twin}, 1.0, True
+            else:
+                print(f"[zmem] update fold skipped: {existing['id']} has another "
+                      "path pattern than this update; rows stay separate")
+                existing = None
         if existing:
             dup_id = existing["id"]
             # v15 (#173 PR-review F04): an EXPLICIT expiry request must not be
