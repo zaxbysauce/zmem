@@ -12,8 +12,9 @@ client. Remote passive prefetch rides the same server via the Hermes
 
 Each tool subprocesses ``store.py`` (same code path as the local memory
 provider — never imports store.py in-process, so the server inherits zmem's
-writer-lease isolation). Result limits are capped server-side to prevent a
-misconfigured remote from bloating its own context.
+writer-lease isolation). With ``ZMEM_MCP_RESIDENT_READER=1``, get_memory reads
+through one resident child instead (issue #634). Result limits are capped
+server-side to prevent a misconfigured remote from bloating its own context.
 
 Run:
     ZMEM_HOME=/path/to/zmem \\
@@ -28,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import atexit
 import contextlib
 import hashlib
 import inspect
@@ -38,6 +40,7 @@ import re
 import signal
 import subprocess
 import sys
+import threading
 import time
 from datetime import datetime, timezone
 from functools import wraps
@@ -1400,6 +1403,21 @@ def _namespace_guard_denial(
 _REPORTING_WRITES = frozenset({"add", "update", "supersede", "invalidate"})
 
 
+def _hub_child_env() -> dict[str, str]:
+    # PR #400 feedback: the hub's OWN store.py children must never inherit
+    # ZMEM_REMOTE_URL — the T-10 remote gate (issue #289) would refuse every
+    # hub-side tool call with exit 2 when the hub process itself carries the
+    # variable (self-referential or stale operator env), wedging the whole
+    # hub.  The hub IS the store owner: its children always run local.
+    return {k: v for k, v in os.environ.items()
+            if k not in {"ZMEM_REMOTE_URL", "ZMEM_MCP_SCOPED_ADD",
+                         "ZMEM_MCP_POSTGRES_PASSIVE_CONNINFO",
+                         "ZMEM_MCP_POSTGRES_WRITER_CONNINFO",
+                         "ZMEM_RESPONSE_BUDGET_SCOPE",
+                         "ZMEM_RESPONSE_BUDGET_WIRE",
+                         "ZMEM_MCP_RESTRICT_RECALL_DIAGNOSTICS"}}
+
+
 def _run_store(
     args: list[str], input_text: str | None = None,
     timing: Optional[dict[str, int]] = None,
@@ -1415,18 +1433,7 @@ def _run_store(
     and the historical TimeoutExpired shape byte-identically."""
     store_py = _resolve_store_py()
     cmd = [sys.executable, str(store_py), *args]
-    # PR #400 feedback: the hub's OWN store.py children must never inherit
-    # ZMEM_REMOTE_URL — the T-10 remote gate (issue #289) would refuse every
-    # hub-side tool call with exit 2 when the hub process itself carries the
-    # variable (self-referential or stale operator env), wedging the whole
-    # hub.  The hub IS the store owner: its children always run local.
-    hub_child_env = {k: v for k, v in os.environ.items()
-                     if k not in {"ZMEM_REMOTE_URL", "ZMEM_MCP_SCOPED_ADD",
-                                  "ZMEM_MCP_POSTGRES_PASSIVE_CONNINFO",
-                                  "ZMEM_MCP_POSTGRES_WRITER_CONNINFO",
-                                  "ZMEM_RESPONSE_BUDGET_SCOPE",
-                                   "ZMEM_RESPONSE_BUDGET_WIRE",
-                                   "ZMEM_MCP_RESTRICT_RECALL_DIAGNOSTICS"}}
+    hub_child_env = _hub_child_env()
     if budget_scope is not None:
         hub_child_env["ZMEM_RESPONSE_BUDGET_SCOPE"] = budget_scope
         hub_child_env["ZMEM_RESPONSE_BUDGET_WIRE"] = "mcp"
@@ -1503,6 +1510,281 @@ def _run_store(
         }
 
 
+# The opt-in resident reader of get_memory. The protocol and the limits of the
+# worker are described in skills/memory/scripts/resident_reader.py.
+_RESIDENT_PROTOCOL = 1
+_RESIDENT_LIMITS = {"idle_s": 60.0, "lifetime_s": 900.0,
+                    "requests": 1000, "memory_mib": 256}
+_RESIDENT_START_S = 30.0  # no read waits for this
+_RESIDENT_REPLY_S = 10.0  # the wait for "started"
+_RESIDENT_BUSY_S = 0.05  # the wait for another read before a cold read
+_RESIDENT_PAUSE_S = 60.0  # no new worker after a failure
+_RESIDENT_FLOOR_S = 1.0  # with less time than this, a read goes cold at once
+_RESIDENT_CUTS = 3  # so many deadlines without a reply are a failure
+# Another id can mean something else on the command line of the cold read.
+_RESIDENT_ID_RE = re.compile(r"[0-9A-Za-z][0-9A-Za-z_-]{0,127}")
+
+
+class _ReadNotStarted(Exception):
+    """The worker did not read: the cold path can do this read."""
+
+
+class _ReadLost(Exception):
+    """The worker started this read and gave no answer."""
+
+
+class _ReadExpired(_ReadLost):
+    """The caller's deadline ended a read that had started."""
+
+
+class _ResidentReader:
+    """The one worker process of this hub. It does one read at a time.
+
+    It knows no caller. A protocol fault or a late reply ends the worker, so
+    an answer cannot reach another read. No read waits for a worker to start:
+    it goes cold, and ``prepare`` then starts the worker for a later read.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._child: "subprocess.Popen | None" = None
+        self._launch: "tuple | None" = None
+        self._ready = False
+        self._sent = 0
+        self._paused_until = 0.0
+        self._cuts = 0  # deadlines that ended a worker since the last reply
+
+    def read(self, launch: tuple, memory_id: str,
+             deadline: "Optional[_Deadline]",
+             cancelled: threading.Event) -> "dict[str, Any] | None":
+        """The record, or None when no row has the id.
+
+        ``cancelled`` belongs to this read, so it ends the worker only when
+        the worker does this read.
+        """
+        if deadline is not None and deadline.remaining_s() < _RESIDENT_FLOOR_S:
+            raise _ReadNotStarted("little time")
+        if not self._lock.acquire(timeout=_RESIDENT_BUSY_S):
+            raise _ReadNotStarted("busy")
+        try:
+            if launch != self._launch or (
+                    self._ready and self._child.poll() is not None):
+                self._drop()
+            if not self._ready or cancelled.is_set():
+                raise _ReadNotStarted("no worker")
+            try:
+                return self._ask(memory_id, deadline)
+            finally:
+                if cancelled.is_set():
+                    self._drop()
+        finally:
+            self._lock.release()
+
+    def prepare(self, launch: tuple) -> None:
+        """Start a worker for a later read, if there is none."""
+        script, env, limits = launch
+        if self._child or not self._lock.acquire(timeout=_RESIDENT_BUSY_S):
+            return
+        try:
+            if (self._child or time.monotonic() < self._paused_until
+                    or not script.is_file()):
+                return
+            try:
+                self._child = subprocess.Popen(  # noqa: S603
+                    [sys.executable, str(script), json.dumps(limits)],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL, env=env)
+                self._launch = launch
+                threading.Thread(
+                    target=self._watch, args=(self._child,), daemon=True).start()
+            except (OSError, RuntimeError):  # no new process, or no new thread
+                self._fail()
+        finally:
+            self._lock.release()
+
+    def close(self) -> None:
+        with self._lock:
+            self._drop()
+
+    def _watch(self, child: "subprocess.Popen") -> None:
+        """Wait for the start, then release a worker that ends between reads."""
+        killer = threading.Timer(_RESIDENT_START_S, child.kill)
+        killer.daemon = True
+        ready = False
+        try:
+            killer.start()
+            ready = (json.loads(child.stdout.readline())
+                     == {"ready": _RESIDENT_PROTOCOL})
+        except (OSError, RuntimeError, ValueError):
+            pass
+        killer.cancel()
+        with self._lock:
+            if self._child is child:
+                if ready:
+                    self._ready = True
+                else:
+                    self._fail()
+        child.wait()
+        if self._child is child:  # else a read released it, and may start another
+            with self._lock:
+                if self._child is child:
+                    self._drop()
+
+    def _fail(self) -> None:
+        """End a worker that did not start, and start no other for a time."""
+        self._paused_until = time.monotonic() + _RESIDENT_PAUSE_S
+        logger.warning("zmem: the resident reader did not start")
+        if self._child:
+            self._child.kill()
+        self._drop()
+
+    def _drop(self) -> None:
+        child, self._child = self._child, None
+        self._ready = False
+        if child is None:
+            return
+        with contextlib.suppress(OSError):
+            child.stdin.close()  # the worker ends at the end of its input
+        try:
+            child.wait(timeout=1.0)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.wait()
+        child.stdout.close()
+
+    def _receive(self) -> dict[str, Any]:
+        line = self._child.stdout.readline()
+        if not line.endswith(b"\n"):
+            raise EOFError("the worker ended")
+        reply = json.loads(line)
+        if not isinstance(reply, dict):
+            raise ValueError("not an object")
+        return reply
+
+    def _ask(self, memory_id: str,
+             deadline: "Optional[_Deadline]") -> "dict[str, Any] | None":
+        child, started, expired = self._child, False, threading.Event()
+        killer: "threading.Timer | None" = None
+        guard = threading.Lock()  # a timer that is not ``killer`` does nothing
+
+        def _allow(cap: float, share: float) -> None:
+            """Kill the worker after ``cap``, or at this share of the deadline."""
+            nonlocal killer
+            left = cap if deadline is None else deadline.remaining_s() * share
+
+            def _end_worker() -> None:
+                with guard:
+                    if killer is timer:
+                        if left < cap:
+                            expired.set()
+                        child.kill()
+
+            timer = threading.Timer(min(cap, left), _end_worker)
+            timer.daemon = True
+            with guard:
+                if killer:
+                    killer.cancel()
+                killer = timer
+            timer.start()
+
+        try:
+            _allow(_RESIDENT_REPLY_S, 0.5)  # the other half is for a cold read
+            self._sent += 1
+            request = {"n": self._sent, "id": memory_id}
+            child.stdin.write(json.dumps(request).encode("ascii") + b"\n")
+            child.stdin.flush()
+            reply = self._receive()
+            self._cuts = 0
+            if reply == {"n": self._sent, "started": True}:
+                started = True
+                _allow(_STORE_TIMEOUT_S, 1.0)  # as for a cold read
+                reply = self._receive()
+            if reply["n"] != self._sent:
+                raise ValueError("the reply to another read")
+            answer = reply["record" if started else "declined"]
+            last = reply["last"]
+        except (OSError, EOFError, KeyError, RuntimeError, ValueError) as exc:
+            self._drop()
+            # No pause after the short deadline of one caller, or after a
+            # worker that ended with 0 at its idle limit.
+            if expired.is_set():
+                self._cuts += not started
+                pause = self._cuts >= _RESIDENT_CUTS
+            else:
+                pause = (started or child.returncode
+                         or not isinstance(exc, (OSError, EOFError)))
+            if pause:
+                self._paused_until = time.monotonic() + _RESIDENT_PAUSE_S
+            logger.warning("zmem: the resident reader ended (%s, started: %s)",
+                           type(exc).__name__, started)
+            lost = _ReadExpired if expired.is_set() else _ReadLost
+            raise (lost if started else _ReadNotStarted)(
+                type(exc).__name__) from exc
+        finally:
+            with guard:
+                if killer:
+                    killer.cancel()
+                killer = None
+        if last:
+            self._drop()
+        if not started:
+            raise _ReadNotStarted(answer)
+        return answer
+
+
+_resident_reader: "_ResidentReader | None" = None
+_resident_reader_guard = threading.Lock()
+
+
+def _get_resident_reader() -> _ResidentReader:
+    global _resident_reader
+    with _resident_reader_guard:
+        if _resident_reader is None:
+            _resident_reader = _ResidentReader()
+            atexit.register(_resident_reader.close)
+        return _resident_reader
+
+
+def _run_resident_get(args: list[str], deadline: "Optional[_Deadline]",
+                      cancelled: threading.Event, **kwargs: Any) -> dict[str, Any]:
+    """``_run_store(["get", "--id", <id>])`` through the resident reader.
+
+    A read that did not start goes to ``_run_store`` once, within the rest of
+    ``deadline``. A read that started is not repeated.
+    """
+    if not _RESIDENT_ID_RE.fullmatch(args[2]):
+        return _run_store(args, **kwargs)
+    reader = _get_resident_reader()
+    # The real path: ZMEM_HOME can go through a link that an upgrade switches.
+    script = os.path.realpath(_resolve_store_py().with_name("resident_reader.py"))
+    launch = (Path(script), _hub_child_env(), dict(_RESIDENT_LIMITS))
+    failed = {"ok": False, "stdout": "", "returncode": 1}
+    try:
+        record = reader.read(launch, args[2], deadline, cancelled)
+    except _ReadNotStarted:
+        if cancelled.is_set():
+            return {**failed, "stderr": "the read was cancelled"}
+        # The try used time, so apply the rule of _run_store_async again.
+        remaining = _STORE_TIMEOUT_S if deadline is None else deadline.remaining_s()
+        if remaining < _STORE_TIMEOUT_S:
+            kwargs["timeout"] = remaining
+        result = _run_store(args, **kwargs)
+    except _ReadExpired:
+        result = {**failed, "deadline_exceeded": True,
+                  "stderr": "the caller's deadline ended the read"}
+    except _ReadLost:
+        result = {**failed, "stderr": "the resident reader stopped during the "
+                                      "read; the read was not repeated"}
+    else:
+        if record is None:
+            result = {**failed, "stderr": f"[zmem] no memory with id {args[2]}"}
+        else:
+            result = {"ok": True, "stdout": json.dumps(record), "stderr": "",
+                      "returncode": 0}
+    reader.prepare(launch)
+    return result
+
+
 # Process-wide concurrency caps. Created lazily inside the running event loop
 # (an asyncio.Semaphore binds to the loop active at construction time), so the
 # first async tool call builds them. Bounds simultaneous store.py subprocesses
@@ -1565,6 +1847,7 @@ async def _run_store_async(
     deadline: "Optional[_Deadline]" = None,
     pool: str = "write",
     budget_scope: str | None = None,
+    resident: bool = False,
 ) -> dict[str, Any]:
     """Async, concurrency-bounded wrapper around the sync ``_run_store``.
 
@@ -1587,6 +1870,9 @@ async def _run_store_async(
     running and briefly exceed the cap (cubic-6). A cancelled call's subprocess
     runs to completion (Python threads can't be killed); its result is
     discarded.
+
+    ``resident`` is only for the ``get`` of get_memory (issue #634). A
+    cancelled call does not start that read, or ends the worker after it.
     """
     sem = _pool_semaphore(pool)
     queue_budget = _QUEUE_TIMEOUT_S
@@ -1674,7 +1960,11 @@ async def _run_store_async(
         if remaining < _STORE_TIMEOUT_S:
             submit_kwargs["timeout"] = remaining
     try:
-        if timing is None:
+        if resident:
+            cancelled = threading.Event()
+            cfut = executor.submit(
+                _run_resident_get, args, deadline, cancelled, **submit_kwargs)
+        elif timing is None:
             # Preserve the historical call shape for partial deployments and
             # tests that provide a compatible _run_store shim without
             # instrumentation.
@@ -1698,7 +1988,12 @@ async def _run_store_async(
             _sem.release()
 
     cfut.add_done_callback(_release_on_worker_done)
-    result = await asyncio.wrap_future(cfut)
+    try:
+        result = await asyncio.wrap_future(cfut)
+    except asyncio.CancelledError:
+        if resident:
+            cancelled.set()
+        raise
     if (deadline is not None
             and result.get("deadline_exceeded") is True
             and "deadline_ms" not in result):
@@ -4408,8 +4703,11 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
         mid = (id or "").strip()
         if not mid:
             return _error("id is required")
+        # Only this read may use the resident reader (issue #634).
+        resident = ({"resident": True}
+                    if os.environ.get("ZMEM_MCP_RESIDENT_READER") == "1" else {})
         r = await _run_store_async(["get", "--id", mid],
-                                   deadline=deadline, pool="read")
+                                   deadline=deadline, pool="read", **resident)
         if not r["ok"]:
             return _store_failure(r)
         stdout = (r["stdout"] or "").strip()

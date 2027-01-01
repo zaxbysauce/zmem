@@ -9,6 +9,13 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Features
 
+- The hub can answer `get_memory` from one warm local reader. Set
+  `ZMEM_MCP_RESIDENT_READER=1` to use it. In a Linux test, a repeated read took
+  about 14 ms, and about 800 ms without it. The first read starts the reader and
+  is not faster. Each read opens the store again, so changes, retirements and
+  access rules apply at once. The default is unchanged
+  ([#634](https://github.com/zaxbysauce/zmem/issues/634)).
+
 - `store.py reembed --relink` restores missing vector index keys from the
   vectors that are already in the store, without a model. It first shows a
   read-only plan. `--token` then applies exactly that plan, one time, after a
@@ -58,6 +65,43 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   contract, and WAL refusal.
 
 ### Fixed
+
+- Queued and local writes have fewer ways to get stuck or to leave old state
+  ([#768](https://github.com/zaxbysauce/zmem/issues/768)). `ops-flush --local`
+  splits the queue by size and by count, so a large queue no longer stops at
+  the 4 MiB input limit. One write that is above the limit alone is refused
+  with `operation_too_large`, and the other writes are applied. When the archive
+  of refused writes is full, the error names the command that frees it and keeps
+  every record. An enqueue is no longer refused when the journal of expired
+  writes is a few bytes below its limit. The hub answers `bad_op` when the ID,
+  the dependency or the target ID of an operation is not valid UTF-8; before,
+  such an ID could become the ID of a different operation. When a write adds its
+  tags to a similar memory, zmem now also retires an installed procedure that
+  was built on that memory.
+
+- **`purge` is safer and claims only what it checked.** A locked or damaged
+  store, or an unusable schema version, is a one-line refusal (exit 4) instead
+  of a traceback. An error after the deletion is exit 6. An unreadable
+  deny-list time still blocks its id and gives a warning. Old-version entries
+  are no longer grouped into one run. Evidence that only a deleted episode
+  summary cites is deleted. A summary that is also a member of its episode is
+  no longer deleted with another member, and a retry no longer deletes older
+  summary versions that the first run kept. With `--scrub-backups`, every text
+  the run knows is searched for in every backup, also in backups without the
+  row, and a retry searches the live store with a text that only a backup still
+  holds. The store remembers that a backup could not be searched, and a retry
+  does not call it clean. Without a text or a record, a backup is "NOT
+  verified" (exit 6); the message says if a new backup helps. If a backup could
+  not be searched, a retry without a text gives exit 6 for the other backups
+  too. If the live store has a record of that purge, delete the backups that are
+  named, run the command again, and then make a new backup; without a record,
+  this does not change the result. A failed search removes an earlier clean
+  record. Purging an
+  entity card also removes copies of parts of it. An entity card or a cut
+  evidence excerpt no longer hides the words of the purged memory (exit 5). A backup
+  that fails its integrity check keeps no record of a clean search. A live
+  retry warns when no clean search is on record
+  ([#771](https://github.com/zaxbysauce/zmem/issues/771)).
 
 - The hub's `recall` and `recall_preview` take `global_limit` (0 to 50). The
   OpenCode plugin sends it, so an explicit recall through a hub keeps to
