@@ -173,9 +173,11 @@ Report against the ACTUAL outcome, by exit code and `pointer.status`:
 - **`conflict` with a `conflict` object** (exit 1): somebody edited the note
   file outside zmem. Give the user the locator and the `next_actions`. The user
   chooses which text stays; do not move, edit or merge the file yourself.
-- **`retired`** (exit 1): the pointer was withdrawn. Run `knowledge reconcile`
-  for the preview, and use `--confirm` only when the user asks to bring the
-  note back.
+- **`retired`** (exit 1): the pointer was withdrawn. Follow `next_actions`. If
+  it names `knowledge reconcile`, run the preview, and use `--confirm` only when
+  the user asks to bring the note back. An older withdrawn version cannot be
+  brought back: do not change its text to get it published, unless the user
+  asks for that.
 
 Integrity re-checks later use the same shape:
 

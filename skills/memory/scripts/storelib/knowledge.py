@@ -576,10 +576,11 @@ def get_pointer_rows(
 
 def last_withdrawn_pointer(
     conn: sqlite3.Connection, namespace: str, target: str, key: str,
+    full_sha256: str | None = None,
 ) -> KnowledgePointer | None:
     """The newest tombstoned pointer this handler had verified, if a secret
     rescan withdrew it; otherwise None.  The caller checks that no verified
-    row is live.
+    row is live.  ``full_sha256``: look at the pointers to that text only.
 
     A tombstone of an advance or a relink is not a withdrawal: a namespace
     move leaves them behind, and a capture may link the same text again.
@@ -599,7 +600,8 @@ def last_withdrawn_pointer(
         except (TypeError, ValueError):
             continue
         if (fields is not None and fields["verified"]
-                and fields["logical_id"] == source_ref):
+                and fields["logical_id"] == source_ref
+                and full_sha256 in (None, fields["full_sha256"])):
             if not (row["supersede_reason"] or "").startswith(
                     _SUPERSEDE_REASON_QUARANTINE):
                 return None
@@ -927,9 +929,10 @@ def link_pointer(
             if (last.row_id if last is not None else None) \
                     != withdrawn_row_id:
                 raise KnowledgePointerWithdrawnError(
-                    f"the pointer for {source_ref!r} in namespace "
-                    f"{namespace!r} was withdrawn meanwhile; nothing was "
-                    "linked"
+                    f"no pointer for {source_ref!r} is live in namespace "
+                    f"{namespace!r}, and its last withdrawal is not the one "
+                    "that this command saw (a secret rescan or a namespace "
+                    "move ran meanwhile); nothing was linked"
                 )
 
         if expected_row_id is None:
