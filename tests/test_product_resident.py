@@ -686,7 +686,8 @@ def _check_started(hub):
 
 
 def _check_deadline(hub):
-    """The deadline of a caller holds, and costs no other caller the worker."""
+    """The deadline of a caller holds. It can end a worker that hangs, and only
+    three such ends in a row pause the workers."""
     with _worker(hub, _ANSWER, "until('start')\nsay(ready=1)") as folder:
         children = _Children()
         assert _ask(hub, children, deadline_ms=10000) == _COLD
@@ -698,23 +699,45 @@ def _check_deadline(hub):
         assert _ask(hub, children)["content"] == "from the worker"
         assert children.counts == (1, 2), children.counts
 
+    # A tiny deadline does not reach a worker that needs more time than that.
+    with _worker(hub, "time.sleep(2.5)\n" + _ANSWER):
+        children = _first(hub, "x")
+        _ask(hub, children, deadline_ms=210)  # too short for a sure cold answer
+        assert not _ended(children.workers[0]), "a tiny deadline ended the worker"
+        with mock.patch.object(hub.module, "_RESIDENT_FLOOR_S", 10.0, create=True):
+            assert _ask(hub, children, deadline_ms=4000) == _COLD
+        assert _ask(hub, children)["content"] == "from the worker"
+        assert len(children.workers) == 1 and not _ended(children.workers[0])
+
     # It hangs before the read: half of the time is for the cold read.
     with _worker(hub, "if (here / 'hang').exists():\n    until('never')\n"
                  + _ANSWER) as folder:
         children = _first(hub, "x")
         (folder / "hang").touch()
-        assert _ask(hub, children, deadline_ms=8000) == _COLD
+        assert _ask(hub, children, deadline_ms=5000) == _COLD
         assert _ended(children.workers[0])
         assert len(children.workers) == 2, "a deadline paused the workers"
         (folder / "hang").unlink()
         _settle(hub)
         assert _ask(hub, children)["content"] == "from the worker"
+        (folder / "hang").touch()  # that answer starts the count again
+        for workers in (3, 4, 4):
+            assert _ask(hub, children, deadline_ms=5000) == _COLD
+            _settle(hub)
+            assert len(children.workers) == workers, (
+                f"{len(children.workers)} workers, not {workers}")
+        assert all(_ended(worker) for worker in children.workers)
 
     # A read that started has all of the time.
     with _worker(hub, "say(n=n, started=True)\ntime.sleep(3.5)\n"
                       "say(n=n, record=row, last=False)"):
         children = _first(hub, "x")
-        result = _ask(hub, children, deadline_ms=6000)
+        result = _ask(hub, children, deadline_ms=6900)
+        assert result.get("content") == "from the worker", result
+        # The timer of the start can fire too late to be cancelled.
+        with mock.patch.object(threading.Timer, "cancel", lambda timer: None), \
+                mock.patch.object(hub.module, "_RESIDENT_REPLY_S", 2.0):
+            result = _ask(hub, children)
         assert result.get("content") == "from the worker", result
 
     with _worker(hub, "say(n=n, started=True)\n"
@@ -723,7 +746,7 @@ def _check_deadline(hub):
         children = _first(hub, "x")
         (folder / "hang").touch()
         cold = len(children.started)
-        late = _ask(hub, children, deadline_ms=2000)
+        late = _ask(hub, children, deadline_ms=6000)
         assert late["error"] == "deadline_exceeded", late
         assert len(children.started) == cold, "a started read was repeated"
         assert len(children.workers) == 2, "a deadline paused the workers"
@@ -733,9 +756,9 @@ def _check_deadline(hub):
         (folder / "go").touch()
         children = _first(hub, "x")
         (folder / "go").unlink()
-        with mock.patch.object(hub.module, "_STORE_TIMEOUT_S", 6), \
-                mock.patch.object(hub.module, "_RESIDENT_REPLY_S", 3.0):
-            late = _ask(hub, children, deadline_ms=7000)
+        with mock.patch.object(hub.module, "_STORE_TIMEOUT_S", 8), \
+                mock.patch.object(hub.module, "_RESIDENT_REPLY_S", 1.5):
+            late = _ask(hub, children, deadline_ms=9000)
         assert late["error"] == "deadline_exceeded", late
         assert children.counts == (1, 2), children.counts
 
