@@ -153,6 +153,32 @@ def test_control_characters_are_escaped():
         assert "evil\x1b]0;x\x07" in json.loads(encoded.stdout)["ids"]
 
 
+def test_credential_in_a_namespace_is_masked():
+    """Issue #758 AC10."""
+    body = "a1b2c3d4e5" * 4
+    token, run = "ghp" + "_" + body, "0f1e2d3c" * 5
+    with _store() as data:
+        with contextlib.closing(_connect(data)) as conn:
+            _add(conn, "token-row", namespace="project:github.com/acme/" + token)
+            _add(conn, "coded-row", namespace="project:github.com/acme/ghp%5F" + body)
+            _add(conn, "label-row", namespace="project:git.test/token/" + run + "/x")
+            conn.commit()
+        encoded, text = _query(data, "--json"), _query(data)
+        shown = {row["id"]: row["namespace"]
+                 for row in json.loads(encoded.stdout)["rows"]}
+        masked = "project:github.com/acme/[REDACTED_SECRET]"
+        assert shown["token-row"] == masked, shown
+        assert shown["coded-row"] == masked, shown
+        assert shown["label-row"] == "project:git.test/token/[REDACTED_SECRET]/x", shown
+        assert shown["web"] == "project:alpha", shown
+        for result in (encoded, text):
+            assert result.returncode == 0, result.stderr
+            for value in (body, run):
+                assert value not in result.stdout + result.stderr
+        assert "token-row\t" + masked + "\t" in text.stdout, text.stdout
+        assert "token-row" in text.stdout.split("IDs:\n", 1)[1].split()
+
+
 def test_unreadable_created_time_is_listed():
     with _store() as data:
         with contextlib.closing(_connect(data)) as conn:

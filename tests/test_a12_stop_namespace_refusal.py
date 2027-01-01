@@ -264,6 +264,12 @@ def test_older_queue_entry_with_a_credential_name_is_not_sent():
             assert outcomes() == [("rejected", REFUSED)], outcomes()
             assert sent() == [], sent()
             log = json.dumps(_log(data)).lower()
+            # Issue #758 AC17: the refused entry keeps no name in clear text.
+            stored = opqueue._read_entries(path)[0]
+            assert stored["args"]["namespace"] == (
+                "project:github.com/acme/[REDACTED_SECRET]"), stored
+            assert stored["args"]["content"] == "use bun in this project", stored
+            assert body.lower() not in path.read_text(encoding="utf-8").lower()
         assert body.lower() not in log + output.getvalue().lower(), token[:4]
 
 

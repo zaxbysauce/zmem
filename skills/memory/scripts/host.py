@@ -494,6 +494,33 @@ def _get_git_remote_url(project_dir: Path) -> str | None:
     return _get_git_remote_status(project_dir)[0]
 
 
+def _password_end(rest: str) -> int:
+    """Where "user:password@" ends in the part of a URL after "://", or 0.
+
+    A password can hold a raw "@" or "/" (issue #758). A stored memory is found
+    by its namespace, so the answer is 0 unless a password or a token is really
+    there: a plain user name, "host:port" and an "@" in the path stay as before.
+    """
+    info = rest.partition("/")[0].rpartition("@")[0]
+    if info:
+        secret = ":" in info
+        if "@" in info and not secret:  # the older rule removes one "name@"
+            try:
+                from redaction import namespace_has_credential
+                secret = namespace_has_credential(info)
+            except Exception:
+                pass
+        end = len(info) + 1
+        return end if secret and re.match(r"[^/]+/.", rest[end:]) else 0
+    # "name:text/" where text is no port. A name with a dot is a host, and one
+    # letter is a drive. The next host has a dot, a port or an IPv6 address.
+    if re.match(r"(?:[^/:.\[]{2,})?:(?!\d*/)", rest):
+        for part in re.finditer(r"/([^/]*@)([^/@]+)(?=/.)", rest):
+            if re.search(r"\.|:\d+$|^\[", part[2]):
+                return part.end(1)
+    return 0
+
+
 def _normalize_remote(url: str) -> str:
     """Normalize a git remote URL to a bare `host/org/repo` form, lowercased,
     with any `.git` suffix and trailing slash stripped. Handles both the SSH
@@ -562,6 +589,10 @@ def _normalize_remote(url: str) -> str:
         host, path = m.group(1), m.group(2)
     else:
         # Any scheme://[user@]host/path form (https, ssh, git, http, ...).
+        scheme = re.match(r"^([A-Za-z][A-Za-z0-9+.-]*)://", u)
+        if scheme and scheme[1].lower() != "file":
+            rest = u[scheme.end():]
+            u = scheme[0] + rest[_password_end(rest):]
         m2 = re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://(?:[^@/]+@)?([^/]+)/(.+)$", u)
         if m2:
             host, path = m2.group(1), m2.group(2)

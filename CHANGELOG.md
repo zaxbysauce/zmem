@@ -9,6 +9,12 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Features
 
+- `knowledge read-many` reads up to 32 current knowledge notes in one command.
+  Each note has its own status, `--max-response-bytes` limits the size of the
+  reply, and a note that changes during the read is never returned as current.
+  Remote mode refuses the command: use `knowledge read` there
+  ([#624](https://github.com/zaxbysauce/zmem/issues/624)).
+
 - `add --json --inspect-spelling` tells you when a new memory was folded into a
   stored one that has the same normalized text but a different spelling. The
   receipt then offers `inspect_keeper`, so you can look at the stored text. The
@@ -41,6 +47,29 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   contract, and WAL refusal.
 
 ### Fixed
+
+- The hub's `recall` and `recall_preview` take `global_limit` (0 to 50). The
+  OpenCode plugin sends it, so an explicit recall through a hub keeps to
+  `globalLimit` and fills the free places with project memories. Before, the
+  plugin cut a finished answer and could lose a project memory. With an older
+  hub the plugin still cuts the answer, and the message gives the number. A
+  memory that a belief head replaces in an answer no longer counts as used
+  ([#769](https://github.com/zaxbysauce/zmem/issues/769)).
+
+- zmem masks passwords and tokens in more places: in JSON text, directly after
+  terminal color codes, and in private keys without an END line. It also knows
+  the tokens of GitLab, npm, AWS sessions, Hugging Face, Stripe, Slack apps,
+  SendGrid, PyPI, DigitalOcean, Shopify, Google OAuth and Atlassian. Secret
+  warnings and the queue keys of mined errors no longer show any of the text.
+  In remote mode, a project name that looks like a credential is refused before
+  zmem writes a file or calls the hub.
+  **What you can notice:** an older memory with one of these shapes is now
+  withheld at recall, also a harmless one such as
+  `"token": "string, required"`. `get --id` still shows it, and `update` can
+  reword it. If your git remote URL holds a password with a raw `@` or `/`, the
+  project name can change; README tells you how to move its memories. The write
+  tools of Hermes need a zmem checkout of this version or newer
+  ([#758](https://github.com/zaxbysauce/zmem/issues/758)).
 
 - The hub `get_memory` tool reads the store once and checks the namespace in
   that same record, and store commands build only the options that they need.

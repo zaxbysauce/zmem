@@ -152,6 +152,9 @@ class _VaultKBHandler(http.server.BaseHTTPRequestHandler):
     # -- routes ----------------------------------------------------------
 
     def do_POST(self):  # noqa: N802 (http.server naming)
+        # Read the body before each reply: Windows resets a connection that is
+        # closed with unread data, and the client then sees no status.
+        raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
         scope = self._scope()
         if scope is None:
             self._reply(401)
@@ -159,9 +162,8 @@ class _VaultKBHandler(http.server.BaseHTTPRequestHandler):
         if scope != "write":
             self._reply(403)   # read scope (or unknown token) may not write
             return
-        length = int(self.headers.get("Content-Length", "0"))
         try:
-            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            body = json.loads(raw.decode("utf-8"))
         except ValueError:
             self._reply(400)
             return
