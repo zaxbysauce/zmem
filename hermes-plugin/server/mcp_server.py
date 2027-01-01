@@ -1519,6 +1519,8 @@ _RESIDENT_START_S = 30.0  # no read waits for this
 _RESIDENT_REPLY_S = 10.0  # the wait for "started"
 _RESIDENT_BUSY_S = 0.05  # the wait for another read before a cold read
 _RESIDENT_PAUSE_S = 60.0  # no new worker after a failure
+_RESIDENT_FLOOR_S = 1.0  # with less time than this, a read goes cold at once
+_RESIDENT_CUTS = 3  # so many deadlines without a reply are a failure
 # Another id can mean something else on the command line of the cold read.
 _RESIDENT_ID_RE = re.compile(r"[0-9A-Za-z][0-9A-Za-z_-]{0,127}")
 
@@ -1550,6 +1552,7 @@ class _ResidentReader:
         self._ready = False
         self._sent = 0
         self._paused_until = 0.0
+        self._cuts = 0  # deadlines that ended a worker since the last reply
 
     def read(self, launch: tuple, memory_id: str,
              deadline: "Optional[_Deadline]",
@@ -1559,6 +1562,8 @@ class _ResidentReader:
         ``cancelled`` belongs to this read, so it ends the worker only when
         the worker does this read.
         """
+        if deadline is not None and deadline.remaining_s() < _RESIDENT_FLOOR_S:
+            raise _ReadNotStarted("little time")
         if not self._lock.acquire(timeout=_RESIDENT_BUSY_S):
             raise _ReadNotStarted("busy")
         try:
@@ -1660,6 +1665,7 @@ class _ResidentReader:
              deadline: "Optional[_Deadline]") -> "dict[str, Any] | None":
         child, started, expired = self._child, False, threading.Event()
         killer: "threading.Timer | None" = None
+        guard = threading.Lock()  # a timer that is not ``killer`` does nothing
 
         def _allow(cap: float, share: float) -> None:
             """Kill the worker after ``cap``, or at this share of the deadline."""
@@ -1667,15 +1673,19 @@ class _ResidentReader:
             left = cap if deadline is None else deadline.remaining_s() * share
 
             def _end_worker() -> None:
-                if left < cap:
-                    expired.set()
-                child.kill()
+                with guard:
+                    if killer is timer:
+                        if left < cap:
+                            expired.set()
+                        child.kill()
 
-            if killer:
-                killer.cancel()
-            killer = threading.Timer(min(cap, left), _end_worker)
-            killer.daemon = True
-            killer.start()
+            timer = threading.Timer(min(cap, left), _end_worker)
+            timer.daemon = True
+            with guard:
+                if killer:
+                    killer.cancel()
+                killer = timer
+            timer.start()
 
         try:
             _allow(_RESIDENT_REPLY_S, 0.5)  # the other half is for a cold read
@@ -1684,6 +1694,7 @@ class _ResidentReader:
             child.stdin.write(json.dumps(request).encode("ascii") + b"\n")
             child.stdin.flush()
             reply = self._receive()
+            self._cuts = 0
             if reply == {"n": self._sent, "started": True}:
                 started = True
                 _allow(_STORE_TIMEOUT_S, 1.0)  # as for a cold read
@@ -1696,9 +1707,13 @@ class _ResidentReader:
             self._drop()
             # No pause after the short deadline of one caller, or after a
             # worker that ended with 0 at its idle limit.
-            if not expired.is_set() and (
-                    started or child.returncode
-                    or not isinstance(exc, (OSError, EOFError))):
+            if expired.is_set():
+                self._cuts += not started
+                pause = self._cuts >= _RESIDENT_CUTS
+            else:
+                pause = (started or child.returncode
+                         or not isinstance(exc, (OSError, EOFError)))
+            if pause:
                 self._paused_until = time.monotonic() + _RESIDENT_PAUSE_S
             logger.warning("zmem: the resident reader ended (%s, started: %s)",
                            type(exc).__name__, started)
@@ -1706,8 +1721,10 @@ class _ResidentReader:
             raise (lost if started else _ReadNotStarted)(
                 type(exc).__name__) from exc
         finally:
-            if killer:
-                killer.cancel()
+            with guard:
+                if killer:
+                    killer.cancel()
+                killer = None
         if last:
             self._drop()
         if not started:
