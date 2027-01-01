@@ -115,7 +115,13 @@ async def _call(url, token, tool, arguments, **_kwargs):
                                  if _MODE == "postgres" else [])}
     if tool == "prefetch":
         if _MODE == "postgres":
-            return _envelope("postgres-reservation-required")
+            # The order of mcp_server.py _postgres_prefetch.
+            if not allowed:
+                return _envelope("scope-filtered")
+            if arguments.get("reserve") is not True:
+                return _envelope("postgres-reservation-required")
+            return dict(_envelope("injected", "<<<FAKE passive memory>>>",
+                                  [_ROW]), reservation="0" * 32)
         if _MODE == "empty":
             return _envelope("empty-pool")
         if not allowed:

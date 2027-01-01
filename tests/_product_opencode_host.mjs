@@ -468,6 +468,27 @@ const scenarios = {
     return out;
   },
 
+  // Dispose while the hub works for a request that no turn owns.
+  async disposing() {
+    remember(hubStore, "MARKER-ONE is the release codeword");
+    const out = {};
+    for (const [key, ask] of [
+      ["compaction", async (session) => (await session.compact()).context],
+      ["noPrompt", (session) => session.system()],
+    ]) {
+      const hooks = await start();
+      process.env.A12_HUB_DELAY = "5";
+      const seen = prefetches().length;
+      const open = ask(new Session(hooks, "s-" + key));
+      await until(() => prefetches().length > seen);
+      const before = Date.now();
+      await hooks.dispose();
+      out[key] = { memory: await open, releasedMs: Date.now() - before };
+      delete process.env.A12_HUB_DELAY;
+    }
+    return out;
+  },
+
   async bounded() {
     remember(hubStore, "MARKER-ONE is the release codeword");
     const hooks = await start();

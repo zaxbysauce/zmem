@@ -200,6 +200,11 @@ def test_lifetime() -> None:
     assert out["disposed"] == [[], []] and out["disposedCompaction"] == []
     assert out["callsAfter"] == out["calls"] == 2, "a call after dispose"
 
+    out = run("disposing")
+    for request in ("compaction", "noPrompt"):
+        assert out[request]["memory"] == [], f"{request}: memory after dispose"
+        assert out[request]["releasedMs"] < 3000, f"{request}: not released"
+
     out = run("bounded")
     assert out["inside"] == 1, "a running turn lost its text inside the limit"
     assert out["outside"] == 2, "the number of held sessions has no limit"

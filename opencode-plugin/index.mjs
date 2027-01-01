@@ -166,9 +166,10 @@ function expandHome(p) {
   return p;
 }
 
-const POSTGRES_UNSUPPORTED_NOTICE = "ZMem added no memory: the hub uses "
-  + "PostgreSQL and requires a delivery reservation that the OpenCode adapter "
-  + "does not support (postgres-reservation-required).";
+const POSTGRES_UNSUPPORTED_NOTICE = "ZMem adds no memory to conversation "
+  + "requests: the hub uses PostgreSQL and requires a delivery acknowledgment "
+  + "that the OpenCode adapter does not support "
+  + "(postgres-reservation-required).";
 const NOTICE_LINE_MAX = 3; // user turns with no reply to judge them by
 const NOTICE_TOTAL_MAX = 10; // user turns per session, whatever happens
 const CONTINUING_FINISH = new Set(["tool-calls", "unknown"]);
@@ -230,18 +231,21 @@ async function callBridge(request, spawnEnv, signal) {
     let errTail = "";
     let settled = false;
     const finish = (value) => {
-      if (!settled) { settled = true; clearTimeout(timer); resolve(value); }
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (signal) signal.removeEventListener("abort", onAbort);
+      resolve(value);
     };
     const timer = setTimeout(() => {
       try { child.kill(); } catch { /* already gone */ }
       finish(bridgeFallback(request, "bridge-timeout"));
     }, BRIDGE_TIMEOUT_MS);
-    if (signal) {
-      signal.addEventListener("abort", () => {
-        try { child.kill(); } catch { /* already gone */ }
-        finish(bridgeFallback(request, "turn-ended"));
-      }, { once: true });
-    }
+    const onAbort = () => {
+      try { child.kill(); } catch { /* already gone */ }
+      finish(bridgeFallback(request, "turn-ended"));
+    };
+    if (signal) signal.addEventListener("abort", onAbort);
     child.stdout.on("data", (chunk) => {
       stdoutBytes += chunk.length;
       if (stdoutBytes > BRIDGE_MAX_STDOUT_BYTES) {
@@ -1260,6 +1264,7 @@ export default async function zmemPlugin(input, options = {}) {
   const compacting = new Map();
   let stepHook = null; // does the host run messages.transform? null: unknown
   let disposed = false;
+  const shutdown = new AbortController(); // for calls that no turn owns
 
   function trimSessions(keep) {
     const size = (session) =>
@@ -1403,7 +1408,9 @@ export default async function zmemPlugin(input, options = {}) {
       // request: for example a title of a session that trimSessions removed.
       if (stepHook) return null;
       // A host that reports no prompts has no turns: ask for each request.
-      return await runInjection(request, bridgeEnv());
+      const envelope = await runInjection(
+        request, bridgeEnv(), shutdown.signal);
+      return disposed ? null : envelope;
     }
     if (stepHook === false
         && (!session.turn || session.turn.id !== session.prompt)) {
@@ -1617,8 +1624,8 @@ export default async function zmemPlugin(input, options = {}) {
         // Never acknowledged: a compaction must not use up the rows that the
         // conversation still needs. The hub lets the reservation expire.
         reserve: true,
-      }, bridgeEnv());
-      if (envelope && envelope.rendered
+      }, bridgeEnv(), shutdown.signal);
+      if (!disposed && envelope && envelope.rendered
           && Array.isArray(output.context)) {
         output.context.push(envelope.rendered);
       }
@@ -1771,6 +1778,7 @@ export default async function zmemPlugin(input, options = {}) {
       // half-streamed messages permanently) before clearing the buffer.
       finalizeAllPending();
       disposed = true; // no more memory from this instance
+      shutdown.abort();
       for (const sessionId of sessions.keys()) endTurn(sessionId);
       sessions.clear();
       compacting.clear();

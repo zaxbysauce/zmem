@@ -1426,6 +1426,17 @@ class DoctorCliTest(unittest.TestCase):
         self.assertEqual(statuses["host-surfaces"], "pass")
         self.assertFalse(report["ok"])
 
+    def test_opencode_missing_entry_fails(self):
+        """Only server.mjs, the entry that OpenCode loads, is missing."""
+        (self.repo / "opencode-plugin" / "server.mjs").unlink()
+        sys.path.insert(0, str(REPO_ROOT / "skills" / "memory" / "scripts"))
+        import doctor  # noqa: E402
+
+        check = doctor._check_opencode_adapter(self.repo)
+        self.assertEqual(check["status"], "fail", check)
+        self.assertIn("opencode-plugin/server.mjs", check["summary"])
+        self.assertNotIn("index.mjs", check["summary"])
+
     def test_opencode_binary_absent_is_not_applicable(self):
         """Complete package + no resolvable opencode executable ->
         not_applicable (never fail: opencode is simply not installed), and
