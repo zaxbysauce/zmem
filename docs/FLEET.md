@@ -217,7 +217,7 @@ it, so a matrix-only edit fails CI), never a silent edit.
 |---|---|---|
 | Claude Code | 2.1.283 | Fleet-hub install fact at issue #280 filing (2026-10-05); no in-repo numeric pin exists. |
 | Codex CLI | 0.160.0 | Fleet-hub install fact at issue #280 filing (2026-10-05); no in-repo numeric pin exists. |
-| OpenCode | 1.18.30 | Fleet-hub install fact at issue #280 filing (2026-10-05); the native OpenCode plugin registers a split surface — passive recall via `experimental.chat.system.transform`, precompact via `experimental.session.compacting`, explicit recall via `zmem_recall`/`zmem_session_start`, and explicit fleet capture via `zmem_add`. The capture tool derives `session:<OpenCode session>` provenance itself, routes remote writes to the authenticated hub (including its namespace guard and attribution), and has no local fallback; session-start and automatic capture/retention moments remain `capability_gap`. In fleet mode `zmem_recall` calls the hub `recall` tool and names the cause when no search ran. A PostgreSQL hub gives OpenCode no memory: the adapter cannot acknowledge a reservation and the hub has no `recall` tool, so the plugin shows one toast per top-level session and adds a system line, repeated on every step until the final answer of a user turn that carried it completes without error (at most 10 user turns per session, or about 3 turns when the host reports no reply). The archive keeps the first and last 2,000 characters of each tool output. The OpenCode transcript archive masks secret shapes, so it can lose text that only looks like one (for example `PASS: tests/foo.sh` at the start of a line). On Linux and macOS the default archive (`<ZMEM_DATA>/transcripts/opencode`) is private to the user: before each write the adapter sets the folder to 0700 and the session file to 0600, also when an earlier version made them, so other accounts (for example a backup or service user) lose access to that folder. Files of an earlier version stay as they were until the first write after the upgrade. A program that had such a file open before keeps its read access, also to later text, until it closes the file. The adapter writes no turn and prints one line on stderr for each turn when a mount ignores the mode change, or when the folder or the file is a symlink or has another owner; symlinks higher in the path are followed. The remedy is to set `ZMEM_OPENCODE_TRANSCRIPTS` to another folder: the adapter does not change modes there, so choose a private folder: files there follow your umask, and they now hold assistant text and tool output. A `~` at the start of that variable now means the home folder, as in `mine-history`; files that an earlier version wrote to a folder named `~` are not moved. A nested host that inherits `ZMEM_OPENCODE_TRANSCRIPTS` while its `ZMEM_DATA` differs does not harden the folder; the outer host normally has already made it private. A symlink to the default folder, or another letter case on macOS, counts as another folder. Windows has no such mode bits: there the ACL of the data folder applies, and the adapter does not check it. An explicit `zmem_recall` applies a set `global_limit` to the answer of the hub, except in the `user:global` namespace, where `limit` bounds the rows (0 returns no `user:global` row; the hub matches at most 3 in a project search) and reports the number of removed rows as `global_rows_removed`, with the reason `global-limit` when no row is left. The hub still reads the removed rows and counts them as used (in a search of all namespaces with a set `global_limit` it reads up to 48 rows), and its `omitted` and `arms` totals can include them. The hub leaves out the project rows that an entity card stands for; when the adapter then removes or cuts that card, the answer says that project rows can be missing. In a search of all namespaces with a set `global_limit`, `limit` counts the ranked rows. Linked rows, earlier versions and belief heads come on top, as on the hub, but some of them can be missing, because the hub chooses them from all the rows that it read. With `limit` 0 a hub is not searched: the answer is empty, with the reason `zero-limit`. With a local store, `limit` 0 stops only the project rows. |
+| OpenCode | 1.18.30 | Fleet-hub install fact at issue #280 filing (2026-10-05); the native OpenCode plugin registers a split surface — passive recall via `experimental.chat.system.transform`, precompact via `experimental.session.compacting`, explicit recall via `zmem_recall`/`zmem_session_start`, and explicit fleet capture via `zmem_add`. The capture tool derives `session:<OpenCode session>` provenance itself, routes remote writes to the authenticated hub (including its namespace guard and attribution), and has no local fallback; session-start and automatic capture/retention moments remain `capability_gap`. In fleet mode `zmem_recall` calls the hub `recall` tool and names the cause when no search ran. A PostgreSQL hub gives OpenCode no memory: the adapter cannot acknowledge a reservation and the hub has no `recall` tool, so the plugin shows one toast per top-level session and adds a system line, repeated on every step until the final answer of a user turn that carried it completes without error (at most 10 user turns per session, or about 3 turns when the host reports no reply). The archive keeps the first and last 2,000 characters of each tool output. The OpenCode transcript archive masks secret shapes, so it can lose text that only looks like one (for example `PASS: tests/foo.sh` at the start of a line). On Linux and macOS the default archive (`<ZMEM_DATA>/transcripts/opencode`) is private to the user: before each write the adapter sets the folder to 0700 and the session file to 0600, also when an earlier version made them, so other accounts (for example a backup or service user) lose access to that folder. Files of an earlier version stay as they were until the first write after the upgrade. A program that had such a file open before keeps its read access, also to later text, until it closes the file. The adapter writes no turn and prints one line on stderr for each turn when a mount ignores the mode change, or when the folder or the file is a symlink or has another owner; symlinks higher in the path are followed. The remedy is to set `ZMEM_OPENCODE_TRANSCRIPTS` to another folder: the adapter does not change modes there, so choose a private folder: files there follow your umask, and they now hold assistant text and tool output. A `~` at the start of that variable now means the home folder, as in `mine-history`; files that an earlier version wrote to a folder named `~` are not moved. A nested host that inherits `ZMEM_OPENCODE_TRANSCRIPTS` while its `ZMEM_DATA` differs does not harden the folder; the outer host normally has already made it private. A symlink to the default folder, or another letter case on macOS, counts as another folder. Windows has no such mode bits: there the ACL of the data folder applies, and the adapter does not check it. An explicit `zmem_recall` takes a `global_limit`; see [OpenCode fleet recall bound](#opencode-fleet-recall-bound). With `limit` 0 a hub is not searched: the answer is empty, with the reason `zero-limit`. With a local store, `limit` 0 stops only the project rows. |
 | Hermes | 0.21.1 | In-repo source pin `cdf4c76` (`scripts/host_canary.py` default; `tests/fixtures/canary/hermes/cdf4c76.json`; asserted by `tests/test_host_canary.py`). Present at the issue's pinned base 80b39602 and unchanged at d116a67. |
 | ZCode | 3.15.3 | **Disclosed deviation:** AC4 asks for "the versions their adapters in this repo target", but the repo contains no numeric ZCode host pin anywhere (checked the plugin manifests, the canary, README, and docs/CLAIMS-AUDIT at both 80b39602 and d116a67). The floor recorded here is `ZCode.exe` ProductVersion 3.15.3.8237, probed on the dev box on 2026-10-15 — the host generation the `hooks.zcode.json` process-hook adapter actually runs on — and is a probe, not an adapter-targeted pin. |
 | DeepSeek (dsh) | 0.2.1-rc.2 | Native Cordis adapter (`deepseek-plugin/`, issues #374/#375). The peerDependencies in `deepseek-plugin/package.json` pin the exact published `@deepseek-ai/*` set the adapter was probed against; **preview-scoped** — first-class support claims require the passing native canary at `docs/host-gate-evidence/deepseek/` (currently `win32`/`headless` only). |
@@ -233,6 +233,43 @@ respectively before forwarding a valid request to `store.py`. An older hub that 
 the optional fields fails open with `reason=hub-bounds-unsupported`; the bridge
 does not replace that response with a client-local SQLite read or pretend the
 hub's default bounds were honored.
+
+### OpenCode fleet recall bound
+
+The hub `recall` and `recall_preview` tools take an optional `global_limit`, an
+integer in `0..50`. Other values are refused before a search. The hub applies
+it where it selects rows, so entity cards, linked rows, earlier versions and
+belief heads belong to the limited result, and only returned rows raise
+`retrieval_count`. In a search of one namespace the `user:global` rows come on
+top of `limit` (default 3). In a search of all namespaces they count inside
+`limit` (default: no separate bound), and linked rows and belief heads then come
+from the other namespaces only. Earlier versions of a returned row are not
+counted. The argument has no effect in `user:global`, where `limit` bounds the
+rows. In a preview it bounds the candidates of all pages together, not each page.
+
+Before it sends the argument, the client reads the tool schemas of the hub, as
+it does for the prefetch bounds. If the hub does not list `global_limit`,
+`zmem_recall` asks again without it and cuts the answer itself. The first
+request stops before a search. A client that does not send the argument gets the
+same answer as before. In `user:global`, `zmem_recall` does not send it, and 0
+returns an empty answer.
+
+The cut of an older hub's answer has these limits:
+
+- That hub matches at most 3 `user:global` rows in a project search. In a search
+  of all namespaces `zmem_recall` reads up to 48 rows from it. Removed rows are
+  counted as used, and the `omitted` and `arms` totals can include them.
+- `global_rows_removed` gives the number of removed rows. The reason is
+  `global-limit` when no row is left.
+- The hub leaves out the project rows that an entity card stands for. When
+  `zmem_recall` then removes or cuts that card, the answer says that project rows
+  can be missing.
+- In a search of all namespaces `limit` counts the ranked rows. Linked rows,
+  earlier versions and belief heads come on top, as on the hub.
+- In a search of all namespaces some linked rows, earlier versions and belief
+  heads can be missing, because the hub chooses them from all the rows that it
+  read. The answer gives the number of withheld earlier versions that were left
+  out because no row names them.
 
 ## DeepSeek adapter (T-13/T-14, preview)
 
@@ -843,8 +880,8 @@ subcommand into four bands — no split-brain local store on a remote box:
   `init`) plus every other memory-table surface (`evidence`, `backup`,
   `operation-feedback` — its caller ignores the rc, a disclosed
   telemetry gap — `apply-ops`, `prefetch`, `hermes-convention`,
-  `hermes-context --action ack-failure`, exports, entity/episode tools,
-  …). The broker-fallback family (launcher cannot route to the broker →
+  `hermes-context --action ack-failure`, `cutover`, exports, entity/episode
+  tools, …). The broker-fallback family (launcher cannot route to the broker →
   local hook bodies run under remote mode) fails OPEN on the refusal:
   empty envelope, no store creation — strictly better than base, which
   created a local store on those paths.
@@ -1321,12 +1358,12 @@ returns request content or executes capture, embedding, or write replay.
 **Rollout, rollback, and re-enable**
 
 For a rolling deployment, upgrade all gateways that use the writer role
-before applying optional migration 7. After the grant is in place, restart each
+before applying the optional `postgres_passive_capture_outcome_v1.sql`. After the grant is in place, restart each
 compatible gateway and verify that `hello` advertises `capture_outcome_v1` before
 routing opted-in captures to it. An older schema remains supported without
 receipt lookup.
 
-To return to a gateway that predates migration 7:
+To return to a gateway that predates that migration:
 
 1. Stop routing new opted-in `add` requests to every compatible gateway.
    Let in-flight captures settle and resolve outstanding handles while the
@@ -1391,8 +1428,8 @@ SQLite hubs are selected when the two PostgreSQL connection settings are absent.
 
 ### Check stored embedding coverage on PostgreSQL
 
-Upgrade all gateways that use `zmem_passive_runtime` before applying migration
-8. Older gateways reject unexpected routine privileges. After applying the
+Upgrade all gateways that use `zmem_passive_runtime` before applying
+`postgres_embedding_census_v1.sql`. Older gateways reject unexpected routine privileges. After applying the
 migration, restart the gateways and check that `hello` advertises
 `embedding_census_v1`. To roll back to an older gateway, first take the
 compatible gateways out of service and revoke `EXECUTE` on
@@ -1429,6 +1466,86 @@ identity verification (`sslmode=verify-full`) for each endpoint. Restart any
 gateway whose census pool retains a standby connection. The tool checks primary
 status when reading and revalidating. The deployment owns fencing and recovery
 guarantees.
+
+### Preview a cutover and compare a restore
+
+`store.py cutover` gives read-only advice. It never switches, migrates,
+imports, deploys, or approves. SQLite stays the default backend. Run it on the
+host of the hub. In remote mode it is refused.
+
+```sh
+python skills/memory/scripts/store.py cutover plan --source <store.sqlite> --target pg-service:<name>
+python skills/memory/scripts/store.py cutover plan --source pg-service:<name> --manifest-out <new-file>
+python skills/memory/scripts/store.py cutover compare --manifest <file> --candidate pg-service:<name> --cut <YYYY-MM-DDTHH:MM:SSZ>
+```
+
+An input is a SQLite store file or `pg-service:NAME`, a libpq service in your
+service file. A connection string is refused, so no password reaches the
+command line. A PostgreSQL input needs the `psycopg` driver and a separate login
+that can read all of `zmem_passive`, for example a member of
+`pg_read_all_data`. Do not use the hub logins and do not give them more rights.
+The connection is read-only and requires `sslmode=verify-full` on TCP.
+
+`plan` lists the steps in order, the state of each step (`found`, `missing`,
+`unknown`, or `manual`), the conversions that do not exist, the queued work, and
+the way back. `active_backend` comes from the two PostgreSQL connection settings
+in the environment of this command. It does not prove what a running hub uses:
+check `hello` for that. There is no import from SQLite to PostgreSQL, so a
+SQLite source that holds any data is always blocked. `found` for a migration
+means that its function exists. The hub makes the full check when it starts.
+
+To compare a restore:
+
+1. Stop the writers and let the queues drain.
+2. Choose the cut: a UTC time after the last write.
+3. Write the manifest of the source with `plan --manifest-out`. Read
+   `manifest_written` in the report. The exit code can be 1 for other reasons.
+4. Make the backup and restore it to a separate place.
+5. Run `compare` within 24 hours.
+
+The manifest holds record IDs, times, and digests, but no memory text. An ID
+that is not a UUID is replaced by a digest, because an imported ID can be any
+text. Keep the manifest private: a digest can confirm a guess of a short text.
+The command gives the file mode 0600. On Windows that mode does not make the
+file private, so write it to a folder that only you can read. The manifest is
+not signed.
+
+`compare` works by ID, so two records that exchanged their IDs are found when
+all totals are equal. `unexpected` lists differences from before the cut.
+`uncertain` lists differences that a stored time puts at or after the cut, and
+the queued work of both sides. `missing` under `unexpected` is confirmed loss.
+Edits that store no time of their own, such as a tag change, count as
+unexpected.
+
+The command reads the tables and columns from the store itself. It compares each
+one, unless `not_checked` in the report names it:
+
+| Part | What it covers |
+|---|---|
+| `identity` | text, namespace, type, source, and creation time of a record |
+| `lineage` | successors, links, entities, evidence, and episodes of a record |
+| `credits` | use counts, feedback, trust, tags, revisions, and expiry of a record |
+| `pending_work` | the receipts that settle retried operations, counted by table |
+| `other_records` | the rows of all other tables, and the position of a PostgreSQL sequence, counted by table |
+| `capabilities` | tables, columns, constraints, indexes, triggers, and functions; for PostgreSQL also owners, and the rights of the hub roles and PUBLIC |
+
+Each list shows at most 20 IDs or names, with the total. A store with more than
+100,000 rows in one table is not compared, and the report is blocked.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | `ready`: nothing that was checked blocks the operator. It is advice, not approval. |
+| 1 | `blocked`: `decision.blocking` names each condition. |
+| 2 | Invalid input, or refused in remote mode. There is no report. |
+
+A comparison is blocked when it is incomplete, when a queue cannot be read, when
+two records cannot be told apart, when a PostgreSQL side is a standby, when
+backend, schema, authority, or grants do not fit, when the manifest is older
+than the cut or than 24 hours, when the candidate is the source itself, and when
+differences or uncertain work remain. A PostgreSQL source is recognized as the
+candidate only while its server has not restarted since the manifest. A dump or
+restore of a drained store does not prove active failover.
+`not_checked` in the report names what the command does not examine.
 
 ## Correcting a memory safely
 
