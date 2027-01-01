@@ -2844,8 +2844,8 @@ The reply has an extra field for each thing that is open:
   user changed these copies, so they stay. stderr gives their paths. Check them
   yourself.
 - `promoted_skills_outdated`, with exit 0: the paths of active skills from
-  `promote` whose memory was redacted, withdrawn or purged. They have no manifest,
-  so ZMem does not move them. Check them, and delete them if they have the secret.
+  `promote` whose memory is no longer live in this store: changed, redacted,
+  withdrawn or purged. They have no manifest, so ZMem does not move them. Check them, and delete them if they have the secret.
   They are named on each run until you delete them.
 - `promoted_skills_not_checked`, with exit 0: `zmem-*` skills that have no manifest
   and do not say which memory they came from, or that cannot be read.

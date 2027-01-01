@@ -174,8 +174,8 @@ def reconcile_after_rescan(conn) -> "tuple[bool, dict]":
     if outdated:
         fields["promoted_skills_outdated"] = list(map(mask_namespace, outdated))
         print("[zmem] rescan-secrets: WARNING - the memory of a promoted skill "
-              "was redacted or withdrawn. The skill is still active and can still "
-              "hold a secret: " + _masked_names(outdated)
+              "is no longer live in this store (changed, redacted, withdrawn or "
+              "purged). The skill is still active and can still hold a secret: " + _masked_names(outdated)
               + ". Check it, and delete it if it has a secret", file=sys.stderr)
     if unchecked:
         fields["promoted_skills_not_checked"] = list(map(mask_namespace, unchecked))

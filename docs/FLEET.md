@@ -698,7 +698,8 @@ actually assigned. An op of an earlier batch is found in `applied_ops` (issue
   named op is not committed, it gets `target_missing` and is not sent again.
 - The queue masks a target that looks like a secret, and an op ID (32 hex
   characters) does. It keeps the ID of an op that is still in the queue file, and
-  the ID in `depends_on`. A masked target gets `target_missing`.
+  the ID in `depends_on`. A delivered op stays in the file until it ages out
+  (seven days unless configured otherwise). A masked target gets `target_missing`.
 - `ops-enqueue` has no option for `depends_on`. So it can name only an op that is
   still in the queue file, and the new op does not wait for that op. Only a
   caller of `opqueue.enqueue` can give `depends_on`.
