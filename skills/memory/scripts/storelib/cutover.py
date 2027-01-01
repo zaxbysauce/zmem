@@ -27,7 +27,7 @@ import sys
 import time
 import uuid
 
-MANIFEST_VERSION = 1
+MANIFEST_VERSION = 2
 REPORT_VERSION = 1
 MAX_IDS = 20
 MAX_RECORDS = 100_000
@@ -120,8 +120,12 @@ _LIMITS = (
 _NOT_CHECKED = (
     "whether writers are stopped", "free disk space", "a running hub",
     "files outside the database, such as sidecars and installed procedures",
-    "attributes and memberships of database roles, rights of other logins, and "
-    "default privileges; the hub checks its own role when it starts",
+    "attributes and memberships of database roles, rights of other logins, who "
+    "granted a right, and default privileges; the hub checks its own role when it "
+    "starts",
+    "rights on the database itself, storage options, and the definitions of types, "
+    "views, rules and other objects that the shipped migrations do not make; "
+    "nothing outside schema zmem_passive is examined in PostgreSQL",
 )
 
 
@@ -314,11 +318,12 @@ class _Rows:
         for kind, at, digest in zip(_CLASSES, times, digests):
             self.add(kind, key, at, digest)
 
-    def row(self, table: str, key: str, at, digest: str) -> None:
-        """One row of another table; ``key`` is a memory ID if it is linked."""
+    def row(self, table: str, key: str, at, digest: str, part: str = "") -> None:
+        """One row of another table. For a linked table ``key`` is a memory ID
+        and ``part`` names the row, so that each row keeps its own time."""
         self.other += 1
         if table in _LINKED:
-            self.add(_LINKED[table][0], _label(key), at, digest)
+            self.add(_LINKED[table][0], f"{_label(key)}/{part}", at, digest)
         else:
             self.add("pending_work" if table in _PENDING else "other_records",
                       f"{table}:{key}", at, digest)
@@ -346,6 +351,8 @@ def _present(path: Path) -> bool:
 def _queued_operations(store: Path) -> int | None:
     from fleet import opqueue
 
+    # The receipt statuses after which the hub needs nothing more (ops.py).
+    settled = {"committed", "duplicate", *opqueue.REFUSAL_STATUSES}
     folder = opqueue._store_queue_dir(store)  # noqa: SLF001
     count = 0
     try:
@@ -358,7 +365,7 @@ def _queued_operations(store: Path) -> int | None:
             for line in (folder / name).read_text(encoding="utf-8").split("\n"):
                 if line.strip():
                     status = json.loads(line)["status"]
-                    if not isinstance(status, str):
+                    if status != "pending" and status not in settled:
                         return None
                     count += status == "pending"
     except (KeyError, OSError, RecursionError, TypeError, ValueError):
@@ -463,8 +470,9 @@ def _read_sqlite_table(conn, table: str, tables: set, rows: _Rows) -> None:
                      _meta_time(key, value, rows.found["identity"]), _digest(value))
             rows.other += key not in _FIXED_META_KEYS
         elif table in _LINKED:
+            part = [values[index] for index in keys] or list(values)
             rows.row(table, str(named[_LINKED[table][1]]), at,
-                     _digest([table, list(named.items())]))
+                     _digest([table, list(named.items())]), _digest([table, part]))
         else:
             rows.row(table, _digest([values[index] for index in keys] or list(values)),
                      at, _digest(list(named.items())))
@@ -535,8 +543,9 @@ def _pg_acl(column: str, kind: str, owner: str) -> str:
     """Rights of the hub roles and of PUBLIC. Other logins may differ. A dump
     leaves out rights that equal the default, and a restore then stores NULL."""
     return f"""(SELECT jsonb_agg(
-        jsonb_build_array(coalesce(r.rolname, 'PUBLIC'), x.privilege_type)
-        ORDER BY r.rolname, x.privilege_type)
+        jsonb_build_array(coalesce(r.rolname, 'PUBLIC'), x.privilege_type,
+                          x.is_grantable)
+        ORDER BY r.rolname, x.privilege_type, x.is_grantable)
       FROM aclexplode(coalesce({column}, acldefault({kind}, {owner}))) x
       LEFT JOIN pg_roles r ON r.oid = x.grantee
       WHERE x.grantee = 0 OR r.rolname = ANY('{{{",".join(_ROLES)}}}'::text[]))"""
@@ -561,10 +570,19 @@ objects(name, digest) AS (
   SELECT 'column:' || rel.relname || '.' || a.attname, """ + _pg_digest(
     "jsonb_build_array(format_type(a.atttypid, a.atttypmod), a.attnotnull, "
     "a.attidentity, a.attgenerated, pg_get_expr(d.adbin, d.adrelid), "
-    "(SELECT l.collname FROM pg_collation l WHERE l.oid = a.attcollation))") + """
+    "(SELECT l.collname FROM pg_collation l WHERE l.oid = a.attcollation), "
+    + _pg_acl("a.attacl", "'c'", "rel.relowner") + ")") + """
     FROM rel JOIN pg_attribute a ON a.attrelid = rel.oid
     LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
-    WHERE rel.relkind = 'r' AND a.attnum > 0 AND NOT a.attisdropped
+    WHERE rel.relkind IN ('r', 'p', 'v', 'm', 'f')
+      AND a.attnum > 0 AND NOT a.attisdropped
+  UNION ALL
+  SELECT 'policy:' || rel.relname || '.' || y.polname, """ + _pg_digest(
+    "jsonb_build_array(y.polcmd, y.polpermissive, "
+    "(SELECT jsonb_agg(coalesce(r.rolname, 'PUBLIC') ORDER BY r.rolname) "
+    "FROM unnest(y.polroles) AS m(id) LEFT JOIN pg_roles r ON r.oid = m.id), "
+    "pg_get_expr(y.polqual, y.polrelid), pg_get_expr(y.polwithcheck, y.polrelid))") + """
+    FROM rel JOIN pg_policy y ON y.polrelid = rel.oid
   UNION ALL
   SELECT 'constraint:' || rel.relname || '.' || k.conname, """ + _pg_digest(
     "jsonb_build_array(pg_get_constraintdef(k.oid), k.convalidated)") + """
@@ -663,10 +681,13 @@ def _pg_table(table: str, columns: list) -> str:
                   f"FROM zmem_passive.{parent} p WHERE p.id = t.{key})")
         else:
             at = "NULL::float8"
-        key = (f"t.{_LINKED[table][1]}::text" if table in _LINKED else
-               _row(_names([item for item in kept if item[2]] or kept)))
-        chosen = ", ".join([key, at, _row([f"'{table}'::text", *_names(kept)])
-                            if table in _LINKED else _row(_names(kept))])
+        named = _names([item for item in kept if item[2]] or kept)
+        if table in _LINKED:
+            head = [f"'{table}'::text"]
+            chosen = ", ".join([f"t.{_LINKED[table][1]}::text", at,
+                                _row(head + _names(kept)), _row(head + named)])
+        else:
+            chosen = ", ".join([_row(named), at, _row(_names(kept))])
     return (f"SELECT {chosen} FROM zmem_passive.{_quoted(table)} t "
             f"LIMIT {MAX_RECORDS + 1}")
 
@@ -685,7 +706,11 @@ def _postgres_state(service: str) -> dict:
         connect_timeout=5, application_name="zmem-cutover",
         options="-c default_transaction_read_only=on -c statement_timeout=60000 "
                 "-c lock_timeout=2000 -c row_security=off -c TimeZone=UTC "
-                "-c search_path=pg_catalog")
+                "-c search_path=pg_catalog "
+                # A server or database setting must not change the text of a value.
+                "-c extra_float_digits=1 -c bytea_output=hex "
+                "-c quote_all_identifiers=off -c DateStyle=ISO "
+                "-c IntervalStyle=postgres")
     try:
         conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         shape = conn.execute(_PG_SHAPE).fetchone()[0]
@@ -1018,15 +1043,18 @@ def _differences(source: dict, candidate: dict, cut: float) -> tuple[dict, dict]
             mine, other = ours.get(key), theirs.get(key)
             if mine and other and mine[1] == other[1]:
                 continue
+            # A memory has one key for itself and one for each linked row.
+            owner = key.partition("/")[0] if kind in ("lineage", "credits") else key
             reported = kind
-            if (key in known[0]) != (key in known[1]):
+            if (owner in known[0]) != (owner in known[1]):
                 if kind != "identity":
                     continue  # its links and credits are missing with it
                 reported = "extra" if mine is None else "missing"
             late = any(side is not None and side[0] is not None and side[0] >= cut
                        for side in (mine, other))
-            (uncertain if late else unexpected)[reported].append(key)
-    return unexpected, uncertain
+            (uncertain if late else unexpected)[reported].append(owner)
+    return ({kind: list(set(found)) for kind, found in unexpected.items()},
+            {kind: list(set(found)) for kind, found in uncertain.items()})
 
 
 def _compare(args) -> int:

@@ -324,6 +324,12 @@ def check_cutover(owner, fixture, database):
         "(principal_id, harness, session_id, authority_instance, ended_at, last_seen_at) "
         "SELECT %s::text, 'codex', 'cutover-ended', instance_id, now(), now() "
         "FROM zmem_passive.authority", (PRINCIPAL,))
+    # A policy, a column grant and a grant option must survive the dump and
+    # restore below as equal, so that a later change of one is a difference.
+    owner.execute("CREATE POLICY zmem_ci_policy ON zmem_passive.memory_link "
+                  "TO zmem_passive_runtime USING (true)")
+    owner.execute("GRANT SELECT (content) ON zmem_passive.memory "
+                  "TO zmem_passive_runtime WITH GRANT OPTION")
     # The command reads the tables and columns from the catalog. Compare them
     # with the standard view, so that none is left out.
     from storelib import cutover as product
@@ -380,6 +386,13 @@ def check_cutover(owner, fixture, database):
             print("PASS_POSTGRES_CUTOVER_DUMP_AND_RESTORE", flush=True)
         report, blocked = compare("copy")
         assert blocked == set() and report["candidate"]["records"] == records, report
+        # Settings of the database must not change a digest.
+        for setting in ("extra_float_digits = 0", "bytea_output = 'escape'",
+                        "quote_all_identifiers = on"):
+            owner.execute(f"ALTER DATABASE zmem_cutover_copy SET {setting}")
+        report, blocked = compare("copy")
+        assert blocked == set(), report
+        owner.execute("ALTER DATABASE zmem_cutover_copy RESET ALL")
         with connect_postgres(
             host="127.0.0.1", port=fixture["port"], dbname="zmem_cutover_copy", user=owner.info.user,
             password=owner.info.password, sslmode="verify-full", sslrootcert=fixture["ca"],
@@ -406,6 +419,11 @@ def check_cutover(owner, fixture, database):
                 "SELECT nextval('zmem_passive.memory_add_order_seq')",
             ):
                 assert copy.execute(lost).rowcount == 1, lost
+            # Rights and a policy that the hub does not check when it starts.
+            copy.execute("GRANT SELECT (id) ON zmem_passive.memory TO zmem_passive_runtime")
+            copy.execute("REVOKE GRANT OPTION FOR SELECT (content) ON zmem_passive.memory "
+                         "FROM zmem_passive_runtime")
+            copy.execute("ALTER POLICY zmem_ci_policy ON zmem_passive.memory_link USING (false)")
             copy.execute("ALTER TABLE zmem_passive.memory DROP CONSTRAINT add_embedding_pair")
             copy.execute("DROP INDEX zmem_passive.memory_add_scope")
             # The hub refuses to start when PUBLIC can use one more routine.
@@ -421,7 +439,9 @@ def check_cutover(owner, fixture, database):
         assert unexpected["other_records"]["tables"] == {
             "memory_add_order_seq": 1, "session_scope": 1, "write_quarantine": 1}, unexpected
         assert unexpected["capabilities"]["names"] == [
+            "column:memory.content", "column:memory.id",
             "constraint:memory.add_embedding_pair", "index:memory_add_scope",
+            "policy:memory_link.zmem_ci_policy",
             "routine:maintenance_quarantine_v1", "routine:set_grant_v1"], unexpected
         assert not any(unexpected[kind]["total"] for kind in ("missing", "extra", "lineage"))
         # A policy that hides rows from this login must not look like a complete read.

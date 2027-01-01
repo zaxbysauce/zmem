@@ -506,7 +506,7 @@ def test_decision():
         _blocked("in_flight_unknown", candidate=torn, compared=True)
         # Incompatible: format, schema, backend, authority.
         other = json.loads(manifest.read_text(encoding="utf-8"))
-        other["version"] = 2
+        other["version"] += 1
         newer = case.root / "newer.json"
         newer.write_text(json.dumps(other), encoding="utf-8")
         _blocked("source_manifest_unsupported", using=newer)
