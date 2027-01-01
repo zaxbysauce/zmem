@@ -334,5 +334,66 @@ def test_a_failed_integrity_check_leaves_no_record():
         _unproven(box.purge(target, extra=_scrub(box)), "store-1.sqlite")
 
 
+# -- one rule: no clean answer without a search or a record that holds -------
+
+def test_a_copied_record_does_not_beat_partial():
+    with purge_store() as box:
+        kept = box.add("an unrelated note")
+        target = box.add(TARGET)
+        box.backup("store-1.sqlite")  # has the row, so it gives the text
+        _clean(box.purge(target))
+        box.share_evidence(EVIDENCE, TARGET, kept)  # the text comes again
+        box.backup("store-2.sqlite")  # copies the record
+        first = _purge_with_a_locked_backup(box, target, "store-2.sqlite")
+        assert "locked" in first.stderr, (first.returncode, first.stderr)
+        _forget_evidence(box)
+        _unproven(box.purge(target, extra=_scrub(box)), "store-2.sqlite")
+
+
+def test_a_failed_live_search_withdraws_the_live_record():
+    with purge_store() as box:
+        target = box.add(TARGET)
+        box.backup("store-1.sqlite")
+        _clean(box.purge(target))
+        first = box.purge_with_fault(
+            "real = purge.compact_and_verify\n"
+            "def fail(path, *a):\n"
+            "    if path == purge.STORE_PATH:\n"
+            "        raise RuntimeError('no compaction')\n"
+            "    return real(path, *a)\n"
+            "purge.compact_and_verify = fail", target,
+            options=", scrub_backups=True")
+        assert first.returncode == 6, (first.returncode, first.stderr)
+        report = json.loads(box.purge(target, extra=["--json"]).stdout)
+        assert report["retry_ids_without_record"] == [target], report
+
+
+def test_the_text_of_one_id_does_not_answer_for_another():
+    with purge_store() as box:
+        first = box.add(TARGET)
+        box.backup("store-1.sqlite")  # older than the second row
+        second = box.add("gribblenock wording of the second row")
+        _clean(box.purge(first, second))
+        result = box.purge(first, second, extra=_scrub(box))
+        _clean(result)
+        assert any("not searched" in line and second in line
+                   for line in result.stdout.splitlines()), result.stdout
+
+
+def test_a_backup_value_that_differs_from_the_deleted_row_is_searched():
+    with purge_store() as box:
+        kept = box.add("an unrelated note")
+        target = box.add(TARGET)
+        snapshot = box.backup("store-1.sqlite")  # has the raw value
+        box.share_evidence(EVIDENCE, TARGET, kept)
+        box.sql("UPDATE memory SET content=?, content_norm=? WHERE id=?",
+                ("a redacted row", "a redacted row", target))
+        assert snapshot.exists()
+        result = box.purge(target, extra=_scrub(box))
+        assert result.returncode == 5, (result.returncode, result.stdout,
+                                        result.stderr)
+        assert "store.sqlite still holds" in result.stderr, result.stderr
+
+
 if __name__ == "__main__":
     sys.exit(run_checks(dict(globals())))
