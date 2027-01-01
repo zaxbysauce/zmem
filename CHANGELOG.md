@@ -9,6 +9,12 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Features
 
+- `knowledge read-many` reads up to 32 current knowledge notes in one command.
+  Each note has its own status, `--max-response-bytes` limits the size of the
+  reply, and a note that changes during the read is never returned as current.
+  Remote mode refuses the command: use `knowledge read` there
+  ([#624](https://github.com/zaxbysauce/zmem/issues/624)).
+
 - `add --json --inspect-spelling` tells you when a new memory was folded into a
   stored one that has the same normalized text but a different spelling. The
   receipt then offers `inspect_keeper`, so you can look at the stored text. The
@@ -41,6 +47,24 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   contract, and WAL refusal.
 
 ### Fixed
+
+- **`purge` is safer and claims only what it checked.** A locked or damaged
+  store, or an unusable schema version, is a one-line refusal (exit 4) instead
+  of a traceback; an error after the deletion is exit 6. An unreadable deny-list
+  time still blocks its id and gives a warning. Old-version deny-list entries
+  are no longer grouped into one run. Evidence that only a deleted episode
+  summary cites is deleted, and the summary's own text is searched for; a
+  summary that is also a member of its episode is no longer deleted with another
+  member. With `--scrub-backups`, every text the run knows is searched for in
+  every backup, including backups without the row. A retry calls a backup clean
+  only when it can show that. If the earlier search found only words shared with
+  kept rows, the retry exits 0 and repeats that warning. Without a text or a
+  record it says "NOT verified" and exits 6, and no purge command changes that
+  (this includes backups handled by earlier versions). An entity card or a cut
+  evidence excerpt no longer hides the words of the purged memory: these now
+  give exit 5, and the message says how to remove a card. A live retry warns
+  when no clean search is on record
+  ([#771](https://github.com/zaxbysauce/zmem/issues/771)).
 
 - zmem masks passwords and tokens in more places: in JSON text, directly after
   terminal color codes, and in private keys without an END line. It also knows

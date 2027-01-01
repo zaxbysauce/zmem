@@ -117,6 +117,38 @@ def _sweep_stale_stages(now: float | None = None) -> None:
             continue
 
 
+def store_fingerprint(store_path: Path | str) -> tuple:
+    """State of the LIVE store files, for a caller that holds one handle
+    across several reads and must notice a later commit.
+
+    Neither open arm can report that itself: ``immutable=1`` does no change
+    detection and the staged arm reads a private copy.  A rollback-journal
+    commit moves the header change counter; a WAL commit changes the ``-wal``
+    bytes (hashed whole, because a restarted WAL is overwritten at the same
+    size); a checkpoint moves the main file's size or mtime.  ``-shm`` is
+    derived state and is left out.  An unreadable file never compares equal.
+    """
+    parts: list = []
+    for suffix in ("", "-wal", "-journal"):
+        path = Path(str(store_path) + suffix)
+        try:
+            stat = os.stat(path)
+            if suffix == "-wal":
+                content = _snapshot_digest(path)
+            else:
+                with open(path, "rb") as stream:
+                    content = stream.read(100)
+        except FileNotFoundError:
+            parts.append(None)
+            continue
+        except OSError:
+            parts.append(object())
+            continue
+        parts.append((stat.st_dev, stat.st_ino, stat.st_size,
+                      stat.st_mtime_ns, content))
+    return tuple(parts)
+
+
 def _discard_stage(stage: Path | None) -> str | None:
     """Remove a staging directory, reporting whether it actually went away.
 
@@ -193,7 +225,8 @@ def open_readonly(store_path: Path | str,
                   lock_aware: bool = False,
                   shallow: bool = False,
                   pin_snapshot: bool = False,
-                  copy_quiet_wal: bool = False) -> ReadOnlyHandle:
+                  copy_quiet_wal: bool = False,
+                  sweep: bool = True) -> ReadOnlyHandle:
     """Open an existing store read-only, sidecar-free by default.
 
     Raises FileNotFoundError when the store does not exist, and
@@ -234,6 +267,9 @@ def open_readonly(store_path: Path | str,
     non-shallow callers that need to keep those bootstrap sidecars out of the
     operator's directory. A quiet WAL store takes arm B's existing verified
     private-copy path; all other combinations retain the behavior above.
+
+    ``sweep=False`` skips the abandoned-stage sweep, for a caller that
+    reopens within one invocation and has already swept.
     """
     store = Path(store_path)
     if not store.is_file():
@@ -246,7 +282,8 @@ def open_readonly(store_path: Path | str,
 
     # Reclaim staging dirs abandoned by hard-killed readers before possibly
     # staging a new one (bounded sweep, see _sweep_stale_stages).
-    _sweep_stale_stages()
+    if sweep:
+        _sweep_stale_stages()
 
     has_residue = _residue_exists()
     # A pinned WAL read through mode=ro may create empty bootstrap sidecars in
