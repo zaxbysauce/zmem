@@ -401,6 +401,11 @@ An edit in the short time between the last comparison and the pointer commit
 stays in the file, but that capture does not report it. `knowledge check
 --locator` and the file itself still show it.
 
+When another capture of the same note starts during a remote capture, the
+delivery record belongs to that one. The remote capture leaves the record as it
+is, reports the true state of its own pointer, and adds a `warning` and
+`next_actions`.
+
 `knowledge reconcile` names the state of one note. It writes nothing without
 `--confirm`:
 

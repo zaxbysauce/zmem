@@ -372,8 +372,8 @@ def _journal_mark(journal: KnowledgeJournal | None, *, target_id: str,
 
     ``ended_ok`` is for a pointer op that is already in the queue or at the
     hub: when another command ended the entry of ``digest`` meanwhile (it is
-    quarantined, or the latest entry is for another text), nothing is marked
-    and the answer is False."""
+    in a terminal state, or the latest entry is for another text), nothing is
+    marked and the answer is False."""
     if journal is None:
         return True
     try:
@@ -389,7 +389,7 @@ def _journal_mark(journal: KnowledgeJournal | None, *, target_id: str,
                          > _STATE_RANK[state]))):
             return True  # identical or further along the same attempt
         if ended_ok and entry is not None and (
-                entry.digest != digest or entry.state == "quarantined"):
+                entry.digest != digest or entry.state in TERMINAL_STATES):
             return False
         raise WorkflowError(
             "journal refused the %r transition for knowledge:%s:%s "
@@ -411,20 +411,21 @@ def _journal_quarantine(journal: KnowledgeJournal | None, *, target_id: str,
     record a new version).  The guard preserves everything else — an
     entry already driven to ``applied`` by a concurrent writer (the same
     screened content landed elsewhere) and any entry belonging to a
-    NEWER attempt are left untouched.  Returns the entry's state after
-    the attempt (``"quarantined"`` on a fresh transition, the untouched
-    state, or None when no entry/journal exists)."""
+    NEWER attempt are left untouched.  Returns the state of THIS text's
+    entry as observed after the attempt; None when there is no journal or the
+    latest entry is for another text."""
     if journal is None:
         return None
     entry = journal.entry_for(target_id, logical_key, namespace)
-    if entry is None:
-        return None
-    if entry.digest != digest or entry.state in TERMINAL_STATES:
-        return entry.state
-    _journal_mark(journal, target_id=target_id, logical_key=logical_key,
-                  state="quarantined", namespace=namespace, digest=digest,
-                  ended_ok=True)
-    return "quarantined"
+    if (entry is not None and entry.digest == digest
+            and entry.state not in TERMINAL_STATES):
+        if _journal_mark(journal, target_id=target_id,
+                         logical_key=logical_key, state="quarantined",
+                         namespace=namespace, digest=digest, ended_ok=True):
+            return "quarantined"
+        entry = journal.entry_for(target_id, logical_key, namespace)
+    return (entry.state if entry is not None and entry.digest == digest
+            else None)
 
 
 # ---------------------------------------------------------------------------
@@ -735,6 +736,7 @@ def capture(*, target_id: str, logical_key: str, text: str,
     cap_detail: str | None = None
     prior_intent = (delivery.get_intent(ref, namespace=namespace)
                     if delivery is not None else None)
+    held = prior_intent  # the delivery record this command saw or wrote last
     # A staked sidecar stake is PRESERVED verbatim across retries even
     # when the journal already reached applied for this digest: the
     # attempt's own verdict is only provable against the AUTHORITATIVE
@@ -834,7 +836,7 @@ def capture(*, target_id: str, logical_key: str, text: str,
                                else known_version + 1)
         # The stake outlives a crash at ANY later point: durable BEFORE
         # the create, keyed by the FULL identity (namespace|ref).
-        delivery.set_intent(ref=ref, namespace=namespace, fields={
+        held = delivery.set_intent(ref=ref, namespace=namespace, fields={
             "target": target_id, "key": logical_key, "namespace": namespace,
             "digest": document.digest, "locator": document.locator,
             "version": version, "expected_row_id": expected_row_id,
@@ -985,10 +987,12 @@ def capture(*, target_id: str, logical_key: str, text: str,
             # Terminal, never ACTIVE-forever: the stale CAS is final for
             # THIS attempt (guard: an entry another writer already drove
             # to applied, or a newer attempt's entry, is untouched).
-            envelope["journal_state"] = _journal_quarantine(
+            ended = _journal_quarantine(
                 tracked_journal, target_id=target_id,
                 logical_key=logical_key, namespace=namespace,
-                digest=document.digest) or envelope["journal_state"]
+                digest=document.digest)
+            if tracked_journal is not None:
+                envelope["journal_state"] = ended
             return envelope
         except store_knowledge.KnowledgePointerConflict as exc:
             entry = journal.entry_for(target_id, logical_key, namespace)
@@ -1005,10 +1009,12 @@ def capture(*, target_id: str, logical_key: str, text: str,
                 "version": version, "expected_row_id": expected_row_id,
                 "row_id": None, "state": "conflict", "op_id": None, "staked": True,
             })
-            envelope["journal_state"] = _journal_quarantine(
+            ended = _journal_quarantine(
                 tracked_journal, target_id=target_id,
                 logical_key=logical_key, namespace=namespace,
-                digest=document.digest) or envelope["journal_state"]
+                digest=document.digest)
+            if tracked_journal is not None:
+                envelope["journal_state"] = ended
             return envelope
         except ValueError as exc:
             # F-001 defense-in-depth: CapturePolicyRefusal (or any other
@@ -1057,13 +1063,38 @@ def capture(*, target_id: str, logical_key: str, text: str,
     if cap_status is None:
         cap_status, cap_detail = hub_capability_status(http)
     entry = journal.entry_for(target_id, logical_key, namespace)
+
+    def _record_delivery(state: str, *, op_id: str | None = None,
+                         row_id: str | None = None,
+                         number: int | None = None) -> dict[str, Any]:
+        """Replace the delivery record unless another capture owns it now: the
+        stake of that one must survive, or its resume loses the CAS.  Returns
+        the reply fields that report a record left alone."""
+        nonlocal held
+        written = delivery.set_intent(
+            ref=ref, namespace=namespace, present=held, fields={
+                "target": target_id, "key": logical_key,
+                "namespace": namespace,
+                "digest": document.digest, "locator": document.locator,
+                "version": version if number is None else number,
+                "expected_row_id": expected_row_id,
+                "row_id": row_id, "state": state, "op_id": op_id,
+                "staked": True,
+            })
+        if written is not None:
+            held = written
+            return {}
+        actions = ["if the other capture of this note is unfinished, repeat "
+                   "it"]
+        if state not in ("applied", "queued"):
+            actions.append("then capture this text again if it must still "
+                           "replace the note")
+        return {"warning": "the delivery record of this note belongs to "
+                           "another capture and was not changed",
+                "next_actions": actions}
+
     if cap_status != "supported":
-        delivery.set_intent(ref=ref, namespace=namespace, fields={
-            "target": target_id, "key": logical_key, "namespace": namespace,
-            "digest": document.digest, "locator": document.locator,
-            "version": version, "expected_row_id": expected_row_id,
-            "row_id": None, "state": "pending", "op_id": None, "staked": True,
-        })
+        envelope.update(_record_delivery("pending"))
         envelope.update({
             # The version IS published (doc_published) but the workflow is
             # NOT complete: ok/completed stay false until the pointer
@@ -1096,12 +1127,7 @@ def capture(*, target_id: str, logical_key: str, text: str,
     _journal_mark(tracked_journal, target_id=target_id,
                   logical_key=logical_key, state="pointer_queued",
                   namespace=namespace, digest=document.digest, ended_ok=True)
-    delivery.set_intent(ref=ref, namespace=namespace, fields={
-        "target": target_id, "key": logical_key, "namespace": namespace,
-        "digest": document.digest, "locator": document.locator,
-        "version": version, "expected_row_id": expected_row_id,
-        "row_id": None, "state": "queued", "op_id": queued["op_id"], "staked": True,
-    })
+    _record_delivery("queued", op_id=queued["op_id"])
     # Best-effort immediate delivery through the SHARED flush (the same
     # reconciliation as the standalone ``knowledge flush``): the drain may
     # carry EARLIER queued entries from this store too, and every one of
@@ -1154,33 +1180,21 @@ def capture(*, target_id: str, logical_key: str, text: str,
                       namespace=namespace, digest=document.digest,
                       ended_ok=True)
         receipt = delivery.receipts().get(queued["op_id"]) or {}
-        prior_row = (delivery.get_intent(ref, namespace=namespace)
-                     or {}).get("row_id")
-        landed_row = (receipt.get("row_id") if receipt.get("row_id")
-                      is not None else prior_row)
-        delivery.set_intent(ref=ref, namespace=namespace, fields={
-            "target": target_id, "key": logical_key, "namespace": namespace,
-            "digest": document.digest, "locator": document.locator,
-            "version": (int(_field(reconciled_row, "version") or 0)
-                        if reconciled_row is not None
-                        else receipt.get("version", version)),
-            "expected_row_id": expected_row_id,
-            "row_id": landed_row,
-            "state": "applied",
-            "staked": True,
-            "op_id": queued["op_id"],
-        })
+        landed_row = receipt.get("row_id")
+        if landed_row is None:
+            # Only from the record of this op: never another capture's row.
+            recorded = delivery.get_intent(ref, namespace=namespace) or {}
+            if recorded.get("op_id") == queued["op_id"]:
+                landed_row = recorded.get("row_id")
+        envelope.update(_record_delivery(
+            "applied", op_id=queued["op_id"], row_id=landed_row,
+            number=(int(_field(reconciled_row, "version") or 0)
+                    if reconciled_row is not None
+                    else receipt.get("version", version))))
     else:
-        delivery.set_intent(ref=ref, namespace=namespace, fields={
-            "target": target_id, "key": logical_key, "namespace": namespace,
-            "digest": document.digest, "locator": document.locator,
-            "version": version, "expected_row_id": expected_row_id,
-            "row_id": None,
-            "state": ("cas_stale"
-                      if receipt_error == "pointer_cas_stale"
-                      else pointer_status),
-            "op_id": queued["op_id"], "staked": True,
-        })
+        envelope.update(_record_delivery(
+            "cas_stale" if receipt_error == "pointer_cas_stale"
+            else pointer_status, op_id=queued["op_id"]))
         if pointer_status == "rejected":
             # The queue entry is already gone (the flush removed it with
             # its receipt), so a later flush can never quarantine it: the
@@ -2424,14 +2438,16 @@ def flush(*, journal=None, delivery=None, http=None,
             return digest.lower()
         return _digest_from_chunks(record.get("fullhash"))
 
-    def _attempt_is_current(ref: str, ns: str, digest: str | None,
-                            op_id: str) -> bool:
-        """The intent still names THIS attempt (no newer capture replaced
-        the stake in the meantime)."""
+    def _record_attempt(ref: str, ns: str, digest: str | None, op_id: str,
+                        fields: Mapping[str, Any]) -> None:
+        """Write the intent only while it still names THIS attempt (no
+        newer capture replaced the stake in the meantime)."""
         current = delivery.get_intent(ref, namespace=ns)
-        return (current is None
+        if (current is None
                 or (current.get("digest") == digest
-                    and current.get("op_id") in (None, op_id)))
+                    and current.get("op_id") in (None, op_id))):
+            delivery.set_intent(ref=ref, namespace=ns, present=current,
+                                fields=fields)
 
     def _reconcile_applied(view: Mapping[str, Any], digest: str,
                            receipt: Mapping[str, Any]) -> None:
@@ -2452,10 +2468,8 @@ def flush(*, journal=None, delivery=None, http=None,
                              state="applied", namespace=entry_ns,
                              digest=digest, ended_ok=True):
                 reconciled.append(str(view["op_id"]))
-        ref = _ref_for(target, key)
-        if _attempt_is_current(ref, entry_ns, digest,
-                               str(view["op_id"])):
-            delivery.set_intent(ref=ref, namespace=entry_ns, fields={
+        _record_attempt(
+            _ref_for(target, key), entry_ns, digest, str(view["op_id"]), {
                 "target": target, "key": key, "namespace": entry_ns,
                 "digest": digest,
                 "locator": str(view.get("locator", "")),
@@ -2480,10 +2494,8 @@ def flush(*, journal=None, delivery=None, http=None,
                                logical_key=key, namespace=entry_ns,
                                digest=digest) == "quarantined":
             quarantined.append(str(view["op_id"]))
-        ref = _ref_for(target, key)
-        if _attempt_is_current(ref, entry_ns, digest,
-                               str(view["op_id"])):
-            delivery.set_intent(ref=ref, namespace=entry_ns, fields={
+        _record_attempt(
+            _ref_for(target, key), entry_ns, digest, str(view["op_id"]), {
                 "target": target, "key": key, "namespace": entry_ns,
                 "digest": digest,
                 "locator": str(view.get("locator", "")),

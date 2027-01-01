@@ -546,14 +546,18 @@ class KnowledgeDelivery:
 
         ``present``: the record that the caller saw or wrote last (None: no
         record).  It is compared under the lock; when another command wrote
-        in between, nothing is written and the answer is None."""
+        in between, nothing is written and the answer is None.  A record with
+        the op id of ``fields`` is the caller's own: a flush writes it too."""
         _validate_ref(ref)
         _validate_intent_namespace(namespace)
         with self._locked():
             obj = self._read()
-            if present is not ... and present != self._present_intent(
-                    obj["intents"], ref, namespace):
-                return None
+            if present is not ...:
+                found = self._present_intent(obj["intents"], ref, namespace)
+                if found != present and not (
+                        found and found.get("op_id")
+                        and found["op_id"] == fields.get("op_id")):
+                    return None
             record = dict(fields)
             record["ref"] = ref
             record["namespace"] = namespace

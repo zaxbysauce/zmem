@@ -1123,6 +1123,9 @@ def _cmd_knowledge(args) -> int:
             elif result.get("previous_note") in ("absent", "retired"):
                 print(f"[zmem] knowledge: the previous note was "
                       f"{result['previous_note']}", file=sys.stderr)
+            if result.get("warning"):
+                print(f"[zmem] knowledge: {result['warning']}",
+                      file=sys.stderr)
             for action in result.get("next_actions") or ():
                 print(f"[zmem] knowledge: next: {action}", file=sys.stderr)
             return _capture_exit(result)
