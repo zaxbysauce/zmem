@@ -647,11 +647,12 @@ deduped, warning_codes?, procedure_retirement_error?}` — a dedup FOLD is `comm
 only a replay. `warning_codes` names what a committed write did not store
 (`tags_truncated`, `expiry_not_applied`); a `duplicate` does not repeat it. One
 receipt can have both fields. `procedure_retirement_error` means the change committed but an
-installed procedure built on it may still be active; `ops-flush --local`
+installed procedure built on it may still be active. That includes a procedure
+built on a similar memory to which the new row added its tags. `ops-flush --local`
 prints it, and a remote client keeps it in the entry's `receipt` in
 `queue/ops-<principal>.jsonl` (run `store.py procedure reconcile --confirm`
 on the hub). A replay retries a pending retirement and reports the result in the
-same way, so a lost response does not hide it. There are six limits:
+same way, so a lost response does not hide it. There are seven limits:
 
 - A replayed `add` or `capture` reports only when it folded into a memory that
   already had a procedure. One that created its row, or that found identical
@@ -668,6 +669,9 @@ same way, so a lost response does not hide it. There are six limits:
   `capture` can report wrongly or stay silent.
 - A replayed `add` or `capture` that cannot be checked (text that is not valid
   Unicode, or a database error) stays silent.
+- A replay does not check the similar memories that got tags from the first
+  application, because the ledger does not record them. The same is true of a
+  repeated `update --operation-id` and of a repeated `add --capture-op-id`.
 
 To see every outcome, run
 `store.py procedure reconcile --confirm` on the machine that holds the store
@@ -984,14 +988,25 @@ never swallowed or reported at the wrong granularity.
   `ops-<principal>.refused.jsonl`. The archive omits
   arguments and arbitrary error text. `ZMEM_OPQUEUE_REFUSED_MAX_BYTES`
   falls back to `ZMEM_OPQUEUE_MAX_BYTES` when missing or invalid. No
-  records are automatically evicted. Reaching the cap refuses the prune.
+  records are automatically evicted. Reaching the cap refuses the enqueue that
+  must archive more. Its error names the command that frees the archive: it
+  renames the file to `ops-<principal>.refused.jsonl.<time>-<id>.old` in the
+  same folder. On Windows, when a shell can expand a character of the path,
+  the error gives the two names and no command. The next enqueue starts a new
+  archive. The renamed file keeps every record, but `doctor --fleet` no longer
+  counts them. Delete it after a review. When the new refusals alone are above the cap, the error names a
+  larger value for `ZMEM_OPQUEUE_REFUSED_MAX_BYTES`.
 - **An operation that cannot be sent or stored is refused alone** (issue
   #768). A text with a lone surrogate, or a number that is not finite, has no
   valid JSON form in UTF-8. `ops-enqueue` refuses it (exit 2, nothing queued).
   A remote flush marks such a queued operation `rejected` with
   `invalid_operation` and sends the others. The engine answers `bad_op` for an
   operation ID or a target ID that SQLite cannot store, and applies the rest of
-  the batch.
+  the batch. The hub answers `bad_op` itself when the operation ID, its kind, `depends_on`,
+  the target ID, the namespace or an identity field of a `knowledge_link`
+  (`target`, `key`, `locator`, `expected_row_id`) is not valid UTF-8.
+  The receipt of a bad operation ID has `op_id: null`, and its `detail` gives
+  the position of the operation in the batch.
 - **Doctor reports what it can measure.** `doctor --fleet` warns about
   pending, refused, expired, or unreadable evidence. It also says how many
   expired records the journal limits removed. Live and archived
@@ -999,6 +1014,11 @@ never swallowed or reported at the wrong granularity.
   preview. Oldest age and flush guidance apply to pending operations.
   The `[PENDING]` overlay shows the newest five plus the number hidden.
 - **The local flush preserves completed chunks.** `ops-flush --local`
+  splits the queue at 256 operations and at the 4 MiB input limit of
+  `apply-ops`. An operation that is above that limit alone is refused with
+  `operation_too_large`, and the others are applied (issue #768). An operation
+  whose `id_or_dep` names an operation of an earlier chunk gets `target_missing`,
+  after a split by count or by size. The flush
   marks each chunk's receipts before starting another. It stops at its
   total budget or a failing chunk and returns exit 1 with `ok: false`.
   Earlier receipts stay marked.

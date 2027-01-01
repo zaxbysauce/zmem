@@ -67,11 +67,22 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 ### Fixed
 
 - **OpenCode loads the ZMem plugin, and memory stays for a whole user turn**
-  ([#618](https://github.com/zaxbysauce/zmem/issues/618)). Add the folder
-  `opencode-plugin` to `plugin` in the OpenCode configuration. Before, OpenCode
-  refused the module. With a hub, each model call of a turn now gets the same
-  memory; title and compaction requests no longer use it up. `store.py doctor`
-  and the OpenCode log show the plugin version and the transport.
+  ([#618](https://github.com/zaxbysauce/zmem/issues/618)). Run `npm ci` in the
+  folder `opencode-plugin`, and add that folder to `plugin` in the OpenCode
+  configuration. Before, OpenCode refused the module. With a hub, the first
+  conversation step of a turn selects memory, and the later steps get the same
+  text. Title and compaction requests no longer use it up. `store.py doctor`
+  and the OpenCode log show the plugin version and the transport. The limits are
+  in `docs/FLEET.md`, "OpenCode memory in a user turn".
+
+- Queued and local writes get stuck less often
+  ([#768](https://github.com/zaxbysauce/zmem/issues/768)):
+  - `ops-flush --local` handles a queue above 4 MiB. Only a write that is
+    too large alone is refused (`operation_too_large`).
+  - When the archive of refused writes is full, the error says how to free it.
+  - The hub refuses an operation with a damaged ID or namespace (`bad_op`).
+  - A write that adds its tags to a similar memory also retires a procedure
+    that was built on that memory.
 
 - **`purge` is safer and claims only what it checked.** A locked or damaged
   store, or an unusable schema version, is a one-line refusal (exit 4) instead

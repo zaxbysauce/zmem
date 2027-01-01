@@ -644,13 +644,7 @@ class CharacterizationTests(unittest.TestCase):
             for flag in ("--belief-heads", "--llm-local"):
                 self.assertIn(flag, r.stdout,
                               f"{cmd} --help must expose {flag} (issue #137)")
-        # 55 -> 56: the state classifier dry-run command joined (issue #174).
-        # 56 -> 57: the entity reclassification command joined (issue #176).
-        # 57 -> 58: the entity-card build/refresh command joined (issue #179).
-        # 58 -> 59: the reconcile-entity-aliases command joined (issue #358).
-        # 59 -> 60: the renew command joined (issue #721).
-        # 60 -> 61: the read-only writes-by-tag command joined (issue #727).
-        # 61 -> 62: the read-only cutover command joined (issue #631).
+        # test_known_subcmds_frozen_against_issue82 has the history of the count.
         self.assertEqual(len(KNOWN_SUBCMDS), 62)
 
     def test_embedding_health_help_surface(self):

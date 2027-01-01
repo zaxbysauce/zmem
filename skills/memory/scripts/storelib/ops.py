@@ -1034,11 +1034,14 @@ def apply_ops(conn: sqlite3.Connection, ops: list[dict[str, Any]],
             # 4. Apply under a per-op savepoint.
             savepoint = f"zmem_op_{index}"
             conn.execute(f"SAVEPOINT {savepoint}")
+            # The rows that this op changed (#726). A new row can add its tags
+            # to a neighbour, and a procedure can cite that row (#768).
+            changed: list[Any] = []
             try:
                 if index in preparation_errors:
                     raise preparation_errors[index]
                 receipt = _apply_one(conn, op_id, kind, args, canonical,
-                                     prepared.get(index))
+                                     prepared.get(index), changed)
                 conn.execute(f"RELEASE SAVEPOINT {savepoint}")
                 if receipt["status"] == "committed":
                     conn.execute(
@@ -1056,10 +1059,10 @@ def apply_ops(conn: sqlite3.Connection, ops: list[dict[str, Any]],
                     if kind in _MUTATING_KINDS:
                         # Both ids: an update tombstones its target and writes
                         # (or folds into) a different row.
-                        _source_changed(receipt, target_probe,
-                                        receipt.get("canonical_id"))
+                        changed += [target_probe, receipt.get("canonical_id")]
                     elif kind in ("add", "capture") and receipt.get("deduped"):
-                        _source_changed(receipt, receipt.get("canonical_id"))
+                        changed.append(receipt.get("canonical_id"))
+                    _source_changed(receipt, *changed)
             except _KnowledgePreparationRequired:
                 conn.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
                 conn.execute(f"RELEASE SAVEPOINT {savepoint}")
@@ -1212,7 +1215,9 @@ def _capture_mode(args: Mapping[str, Any]) -> str:
 
 def _apply_one(conn: sqlite3.Connection, op_id: str, kind: str,
                args: Mapping[str, Any],
-               canonical: Mapping[str, str], prepared_embedding=None) -> dict[str, Any]:
+               canonical: Mapping[str, str], prepared_embedding=None,
+               changed: Optional[list[Any]] = None) -> dict[str, Any]:
+    """Apply one op; add the neighbour rows that it tagged to ``changed``."""
     if kind == "knowledge_link":
         # PR1: the authoritative pointer CAS. The fields are revalidated
         # here (the admission block's check is the gate; this is the single
@@ -1271,6 +1276,8 @@ def _apply_one(conn: sqlite3.Connection, op_id: str, kind: str,
             inject_until=(str(args["inject_until"])
                           if args.get("inject_until") else None),
         )
+        if changed is not None:
+            changed.extend(result.tagged_neighbors)
         return _receipt(op_id, kind, "committed", canonical_id=str(result),
                         deduped=bool(getattr(result, "deduped", False)),
                         warning_codes=_loss_codes(result))
@@ -1307,6 +1314,8 @@ def _apply_one(conn: sqlite3.Connection, op_id: str, kind: str,
             inject_until=(str(args["inject_until"])
                           if args.get("inject_until") else None),
         )
+        if changed is not None:
+            changed.extend(result.tagged_neighbors)
         return _receipt(op_id, kind, "committed", canonical_id=str(result),
                         created_new=bool(created_new),
                         warning_codes=_loss_codes(result))
