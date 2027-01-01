@@ -1472,11 +1472,15 @@ def retry(*, target_id: str, logical_key: str,
         return _refusal("retry refused: the current note could not be "
                         "checked (%s); nothing linked" % exc)
     except _OutsideEdit as exc:
+        # A retry reads its own version back: when that is the edited file,
+        # the recorded text must be in its place again.
         return _refusal(
             "retry refused: %s; nothing linked" % exc,
-            envelope=None if exc.locator == locator else _edit_conflict(
+            envelope=_edit_conflict(
                 exc, locator=locator, digest=digest, version=version,
-                then="run knowledge retry again"))
+                then=("put the recorded text in its place and "
+                      if exc.locator == locator else "")
+                + "run knowledge retry again"))
     except store_knowledge.KnowledgePointerCasError as exc:
         # Post-link crash reconciliation (FB-002): the CAS refused, but
         # the AUTHORITATIVE pointer may EXACTLY match what THIS retry
@@ -2056,14 +2060,14 @@ def reconcile(*, conn, target_id: str, logical_key: str,
         raise WorkflowError(str(exc)) from exc
 
     # The pointer is live from here on: a record that fails is a warning.
-    journal_state, extra = "applied", {}
+    journal_state, extra = None, {}
     try:
         _journal_mark(journal, target_id=target_id, logical_key=logical_key,
                       state="applied", namespace=namespace,
                       digest=shown.full_sha256)
+        journal_state = "applied"
         _record_intent(intent, "applied", landed["row_id"])
     except (RuntimeError, OSError) as exc:  # LockError has no closer base
-        journal_state = None
         extra = {
             "warning": "the pointer is live, but its records are incomplete "
                        "(%s)" % exc.__class__.__name__,
