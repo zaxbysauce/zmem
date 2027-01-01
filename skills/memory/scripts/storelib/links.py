@@ -471,7 +471,7 @@ def generate_links_on_write(
     incoming row's type (None => unknown => treated as non-lesson).
 
     Deterministic — no LLM (see module doc). Returns a small report for the
-    caller's stdout note.
+    caller's stdout note, with the IDs of the neighbors that got new tags.
     """
     # Polarity helper imported function-locally for the same cycle reason as
     # the lexical helpers (consolidate -> write -> links).
@@ -489,7 +489,8 @@ def generate_links_on_write(
                      else _link_neighbors_lexical(conn, mid, content, tags, namespace, threshold))
         count = len(neighbors)
 
-    report = {"related": 0, "contradicts": 0, "neighbors": count, "subject_suppressed": 0}
+    report = {"related": 0, "contradicts": 0, "neighbors": count, "subject_suppressed": 0,
+              "tagged": []}
     if not count:
         return report
 
@@ -531,6 +532,7 @@ def generate_links_on_write(
                     )
                     _store_generation.bump_mutation_generation(conn)  # issue #474 census
                     relink_memory(conn, row["id"])
+                    report["tagged"].append(row["id"])
     if report["subject_suppressed"]:
         from storelib import subject as _veto_subject
         print(

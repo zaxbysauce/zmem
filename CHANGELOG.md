@@ -66,6 +66,24 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
+- **`purge` and read-only commands handle three rare cases**
+  ([#772](https://github.com/zaxbysauce/zmem/issues/772)):
+  - `purge --scrub-backups` prints a WARNING when the only proof that a backup is
+    clean can be a copy of the record of the store.
+  - If `purge` cannot withdraw an old "clean" record, it leaves the backups as
+    they are, so the next run can still search for the text.
+  - On Windows, a command no longer fails at once when another command is just
+    removing the `-wal` file of the store. It tries again for a moment.
+
+- Queued and local writes get stuck less often
+  ([#768](https://github.com/zaxbysauce/zmem/issues/768)):
+  - `ops-flush --local` handles a queue above 4 MiB. Only a write that is
+    too large alone is refused (`operation_too_large`).
+  - When the archive of refused writes is full, the error says how to free it.
+  - The hub refuses an operation with a damaged ID or namespace (`bad_op`).
+  - A write that adds its tags to a similar memory also retires a procedure
+    that was built on that memory.
+
 - **`purge` is safer and claims only what it checked.** A locked or damaged
   store, or an unusable schema version, is a one-line refusal (exit 4) instead
   of a traceback. An error after the deletion is exit 6. An unreadable
