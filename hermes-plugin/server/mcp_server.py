@@ -5262,20 +5262,23 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
             kind = op.get("op")
             # Issue #768: the pipe to the store replaces a lone surrogate by
             # "?", so an ID that holds one could become the ID of another op.
+            # A namespace, target and key identify a knowledge pointer.
             # The answer is UTF-8 too: it cannot repeat a bad op_id, and a
             # replaced one could settle another op, so the index names the op.
             op_id = op.get("op_id")
             if not all(_is_utf8_text(value) for value in (
-                    op_id, op.get("depends_on"), args_dict.get("id_or_dep"),
-                    args_dict.get("id"))):
+                    op_id, op.get("depends_on"), ns,
+                    *(args_dict.get(name) for name in (
+                        "id_or_dep", "id", "target", "key", "locator",
+                        "expected_row_id")))):
                 denied_receipts.append({
                     "op_id": op_id if _is_utf8_text(op_id) else None,
-                    "op": kind,
+                    "op": kind if _is_utf8_text(kind) else None,
                     "status": "rejected",
                     "canonical_id": None,
                     "deduped": False,
                     "error": "bad_op",
-                    "detail": f"ops[{index}] has an ID that is not valid UTF-8",
+                    "detail": f"ops[{index}] has an ID or a namespace that is not valid UTF-8",
                 })
                 continue
             # Issue #414 AC1 (review F1): the guard sees the EFFECTIVE

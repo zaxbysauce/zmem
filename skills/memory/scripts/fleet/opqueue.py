@@ -384,9 +384,14 @@ def _archive_refusals(journal: Path, records: list[dict[str, Any]],
             target = journal.with_name(
                 f"{journal.name}.{time.strftime('%Y%m%dT%H%M%S')}-"
                 f"{uuid.uuid4().hex[:8]}.old")
-            step = "move the archive away, which keeps its records. To do so, run: " + (
-                f'move "{journal}" "{target}"' if os.name == "nt"
-                else shlex.join(["mv", str(journal), str(target)]))
+            step = "move the archive away, which keeps its records. To do so, "
+            if os.name != "nt":
+                step += "run: " + shlex.join(["mv", str(journal), str(target)])
+            elif any(char in str(journal) for char in "%$`!["):
+                # cmd or PowerShell can expand it inside the quotes.
+                step += f"rename {journal} to {target}"
+            else:
+                step += f'run: move "{journal}" "{target}"'
         raise QueueOverflowError(f"{exc}. To queue again, {step}") from exc
 
 
@@ -440,8 +445,10 @@ def _trim_expired_journal(journal: Path, records: list[dict[str, Any]],
         "removed_records": removed_records(rows) + len(settled)}])
     needed = _rows_size([*kept, *staged, *fresh])
     if torn:
-        # A rewrite puts a blank line before it, and an append ends it.
-        needed += len(("\n" + torn + "\n").replace("\n", os.linesep).encode("utf-8"))
+        # A rewrite puts a blank line before it. An append ends it, but a retry
+        # (a staged record) rewrites the journal and does not append.
+        tail = "\n" + torn + ("\n" if fresh and not staged else "")
+        needed += len(tail.replace("\n", os.linesep).encode("utf-8"))
     if needed <= room and len(kept) == len(settled):
         return records
     if needed > room and torn:

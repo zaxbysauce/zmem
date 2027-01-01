@@ -627,7 +627,8 @@ same way, so a lost response does not hide it. There are seven limits:
 - A replayed `add` or `capture` that cannot be checked (text that is not valid
   Unicode, or a database error) stays silent.
 - A replay does not check the similar memories that got tags from the first
-  application, because the ledger does not record them.
+  application, because the ledger does not record them. The same is true of a
+  repeated `update --operation-id` and of a repeated `add --capture-op-id`.
 
 To see every outcome, run
 `store.py procedure reconcile --confirm` on the machine that holds the store
@@ -947,9 +948,10 @@ never swallowed or reported at the wrong granularity.
   records are automatically evicted. Reaching the cap refuses the enqueue that
   must archive more. Its error names the command that frees the archive: it
   renames the file to `ops-<principal>.refused.jsonl.<time>-<id>.old` in the
-  same folder. The next enqueue starts a new archive. The renamed file keeps
-  every record, but `doctor --fleet` no longer counts them. Delete it after a
-  review. When the new refusals alone are above the cap, the error names a
+  same folder. On Windows, when a shell can expand a character of the path,
+  the error gives the two names and no command. The next enqueue starts a new
+  archive. The renamed file keeps every record, but `doctor --fleet` no longer
+  counts them. Delete it after a review. When the new refusals alone are above the cap, the error names a
   larger value for `ZMEM_OPQUEUE_REFUSED_MAX_BYTES`.
 - **An operation that cannot be sent or stored is refused alone** (issue
   #768). A text with a lone surrogate, or a number that is not finite, has no
@@ -957,9 +959,11 @@ never swallowed or reported at the wrong granularity.
   A remote flush marks such a queued operation `rejected` with
   `invalid_operation` and sends the others. The engine answers `bad_op` for an
   operation ID or a target ID that SQLite cannot store, and applies the rest of
-  the batch. The hub answers `bad_op` itself when the operation ID, `depends_on`
-  or the target ID is not valid UTF-8. The receipt of a bad operation ID has
-  `op_id: null`, and its `detail` gives the position of the operation in the batch.
+  the batch. The hub answers `bad_op` itself when the operation ID, `depends_on`,
+  the target ID, the namespace or an identity field of a `knowledge_link`
+  (`target`, `key`, `locator`, `expected_row_id`) is not valid UTF-8.
+  The receipt of a bad operation ID has `op_id: null`, and its `detail` gives
+  the position of the operation in the batch.
 - **Doctor reports what it can measure.** `doctor --fleet` warns about
   pending, refused, expired, or unreadable evidence. It also says how many
   expired records the journal limits removed. Live and archived
@@ -969,7 +973,9 @@ never swallowed or reported at the wrong granularity.
 - **The local flush preserves completed chunks.** `ops-flush --local`
   splits the queue at 256 operations and at the 4 MiB input limit of
   `apply-ops`. An operation that is above that limit alone is refused with
-  `operation_too_large`, and the others are applied (issue #768). The flush
+  `operation_too_large`, and the others are applied (issue #768). An operation
+  whose `id_or_dep` names an operation of an earlier chunk gets `target_missing`,
+  after a split by count or by size. The flush
   marks each chunk's receipts before starting another. It stops at its
   total budget or a failing chunk and returns exit 1 with `ok: false`.
   Earlier receipts stay marked.
