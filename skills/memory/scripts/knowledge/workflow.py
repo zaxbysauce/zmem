@@ -1985,7 +1985,7 @@ def reconcile(*, conn, target_id: str, logical_key: str,
         return report
 
     from knowledge.delivery import (  # noqa: PLC0415
-        DeliveryError, KnowledgeDelivery, default_delivery_path)
+        KnowledgeDelivery, default_delivery_path)
 
     delivery = KnowledgeDelivery(default_delivery_path())
     ref = _ref_for(target_id, logical_key)
@@ -2039,7 +2039,7 @@ def reconcile(*, conn, target_id: str, logical_key: str,
         _journal_mark(journal, target_id=target_id, logical_key=logical_key,
                       state="applied", namespace=namespace)
         _record_intent("applied", landed["row_id"])
-    except (WorkflowError, JournalError, DeliveryError, OSError) as exc:
+    except (RuntimeError, OSError) as exc:  # LockError has no closer base
         journal_state = None
         extra = {
             "warning": "the pointer is live, but its records are incomplete "
