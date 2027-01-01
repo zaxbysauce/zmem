@@ -541,11 +541,23 @@ class KnowledgeDelivery:
                 if key not in drop}
 
     def set_intent(self, *, ref: str, fields: Mapping[str, Any],
-                   namespace: str = "") -> dict:
+                   namespace: str = "", present: object = ...) -> dict | None:
+        """Replace the intent of one identity.
+
+        ``present``: the record that the caller saw or wrote last (None: no
+        record).  It is compared under the lock; when another command wrote
+        in between, nothing is written and the answer is None.  A record with
+        the op id of ``fields`` is the caller's own: a flush writes it too."""
         _validate_ref(ref)
         _validate_intent_namespace(namespace)
         with self._locked():
             obj = self._read()
+            if present is not ...:
+                found = self._present_intent(obj["intents"], ref, namespace)
+                if found != present and not (
+                        found and found.get("op_id")
+                        and found["op_id"] == fields.get("op_id")):
+                    return None
             record = dict(fields)
             record["ref"] = ref
             record["namespace"] = namespace
@@ -560,16 +572,20 @@ class KnowledgeDelivery:
         _validate_ref(ref)
         _validate_intent_namespace(namespace)
         with self._locked():
-            intents = self._read()["intents"]
-            record = intents.get(self._intent_key(ref, namespace))
-            if record is None:
-                # Pre-namespace sidecar records were keyed by the bare ref
-                # and carry no namespace field: keep honoring them so an
-                # in-flight stake written before the fix survives.
-                legacy = intents.get(ref)
-                if isinstance(legacy, dict) and "namespace" not in legacy:
-                    record = legacy
-            return record
+            return self._present_intent(self._read()["intents"], ref,
+                                        namespace)
+
+    def _present_intent(self, intents: dict[str, Any], ref: str,
+                        namespace: str) -> dict[str, Any] | None:
+        record = intents.get(self._intent_key(ref, namespace))
+        if record is None:
+            # Pre-namespace sidecar records were keyed by the bare ref
+            # and carry no namespace field: keep honoring them so an
+            # in-flight stake written before the fix survives.
+            legacy = intents.get(ref)
+            if isinstance(legacy, dict) and "namespace" not in legacy:
+                record = legacy
+        return record
 
     def snapshot(self) -> dict[str, Any]:
         """A consistent copy of the whole sidecar (status rendering)."""

@@ -31,6 +31,11 @@ Capture order (frozen by the plan's crash-recovery law — do not reorder):
    journal re-records nothing, the create answers ``existed_match``, and
    the link answers ``noop``.
 
+Outside edits (#632; local profile, markdown targets): the note file that
+the live pointer names is compared with its verified digest before step 2
+and again just before step 5.  An edit that the new version does not contain
+is a ``conflict``; no step moves or rewrites the edited file.
+
 Journal contract: the journal IS the intent record — no workflow-side
 bypass.  While an identity's latest entry is ACTIVE, a changed-digest
 capture fails honestly BEFORE the create; once the latest entry is
@@ -66,6 +71,7 @@ actually holds.
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import signal
 import sqlite3
@@ -76,9 +82,12 @@ from knowledge.documents import (
     ConflictError as _DocConflictError,
     CreateResult,
     DocumentRejected,
+    MissingVersionError,
     TargetError as _TargetError,
+    content_digest,
     open_target,
     prepare_document,
+    text_digest,
 )
 from knowledge.journal import (
     TERMINAL_STATES,
@@ -97,6 +106,7 @@ __all__ = [
     "flush",
     "read",
     "read_many",
+    "reconcile",
     "status",
 ]
 
@@ -349,7 +359,8 @@ def _journal_record(journal: KnowledgeJournal | None, *, target_id: str,
 
 def _journal_mark(journal: KnowledgeJournal | None, *, target_id: str,
                   logical_key: str, state: str,
-                  namespace: str = "") -> None:
+                  namespace: str = "", digest: str | None = None,
+                  ended_ok: bool = False) -> bool:
     """Advance the journal; only a CHECKED reconciliation may absorb a
     refusal: the recorded state is identical, or it is strictly further
     along THIS attempt's monotone chain (a retry re-marking doc_verified
@@ -357,26 +368,36 @@ def _journal_mark(journal: KnowledgeJournal | None, *, target_id: str,
     else — corrupt file, busy lock, quarantined entry, a state not on the
     forward path — is re-raised as :class:`WorkflowError` — a journal
     failure is never swallowed, so a capture can never report completed
-    against a journal that did not record it."""
+    against a journal that did not record it.
+
+    ``ended_ok`` is for a pointer op that is already in the queue or at the
+    hub: when another command ended the entry of ``digest`` meanwhile (it is
+    in a terminal state, or the latest entry is for another text), nothing is
+    marked and the answer is False."""
     if journal is None:
-        return
+        return True
     try:
         journal.mark(target_id=target_id, logical_key=logical_key,
-                     state=state, namespace=namespace)
+                     state=state, namespace=namespace, digest=digest)
     except JournalError as exc:
         entry = journal.entry_for(target_id, logical_key, namespace)
-        if entry is not None and (entry.state == state
-                                  or (state in _STATE_RANK
-                                      and entry.state in _STATE_RANK
-                                      and _STATE_RANK[entry.state]
-                                      > _STATE_RANK[state])):
-            return  # identical or already-further-along the same attempt
+        if (entry is not None and digest in (None, entry.digest)
+                and (entry.state == state
+                     or (state in _STATE_RANK
+                         and entry.state in _STATE_RANK
+                         and _STATE_RANK[entry.state]
+                         > _STATE_RANK[state]))):
+            return True  # identical or further along the same attempt
+        if ended_ok and entry is not None and (
+                entry.digest != digest or entry.state in TERMINAL_STATES):
+            return False
         raise WorkflowError(
             "journal refused the %r transition for knowledge:%s:%s "
             "(namespace %r, latest state %r); the publication state is "
             "NOT recorded — resolve the journal before retrying" %
             (state, target_id, logical_key, namespace,
              entry.state if entry is not None else "unknown")) from exc
+    return True
 
 
 def _journal_quarantine(journal: KnowledgeJournal | None, *, target_id: str,
@@ -390,19 +411,118 @@ def _journal_quarantine(journal: KnowledgeJournal | None, *, target_id: str,
     record a new version).  The guard preserves everything else — an
     entry already driven to ``applied`` by a concurrent writer (the same
     screened content landed elsewhere) and any entry belonging to a
-    NEWER attempt are left untouched.  Returns the entry's state after
-    the attempt (``"quarantined"`` on a fresh transition, the untouched
-    state, or None when no entry/journal exists)."""
+    NEWER attempt are left untouched.  Returns the state of THIS text's
+    entry as observed after the attempt; None when there is no journal or the
+    latest entry is for another text."""
     if journal is None:
         return None
     entry = journal.entry_for(target_id, logical_key, namespace)
-    if entry is None:
-        return None
-    if entry.digest != digest or entry.state in TERMINAL_STATES:
-        return entry.state
-    _journal_mark(journal, target_id=target_id, logical_key=logical_key,
-                  state="quarantined", namespace=namespace)
-    return "quarantined"
+    if (entry is not None and entry.digest == digest
+            and entry.state not in TERMINAL_STATES):
+        if _journal_mark(journal, target_id=target_id,
+                         logical_key=logical_key, state="quarantined",
+                         namespace=namespace, digest=digest, ended_ok=True):
+            return "quarantined"
+        entry = journal.entry_for(target_id, logical_key, namespace)
+    return (entry.state if entry is not None and entry.digest == digest
+            else None)
+
+
+# ---------------------------------------------------------------------------
+# notes that were changed outside zmem (#632)
+
+
+class _OutsideEdit(Exception):
+    """The note file of a live pointer no longer has its verified bytes."""
+
+    def __init__(self, locator: str, expected: str, found: bytes) -> None:
+        super().__init__("the note at %r was edited outside zmem" % locator)
+        self.locator = locator
+        self.expected = expected
+        self.actual = content_digest(found)
+        # False: only line ends changed, so there is no new text to capture.
+        self.new_text = text_digest(found) != expected
+
+
+def _note_state(client, pointer) -> tuple[str, bytes | None]:
+    """The file that ``pointer`` names, as ``current``, ``edited`` or
+    ``absent``, and its bytes.  A target that cannot be checked raises its
+    TargetError: it is never reported as absent."""
+    try:
+        data = client.read(pointer.locator)
+    except MissingVersionError:
+        return "absent", None
+    return ("current" if content_digest(data) == pointer.full_sha256
+            else "edited"), data
+
+
+def _refuse_outside_edit(client, pointer, proposed: str) -> str:
+    """Compare the last verified digest, the file as it is now and the
+    ``proposed`` digest.  Raises :class:`_OutsideEdit` for new text that the
+    proposed version does not contain, or when the edited file is in the
+    place of the proposed version; otherwise returns the note state."""
+    state, data = _note_state(client, pointer)
+    if state == "edited" and (
+            pointer.full_sha256 == proposed
+            or text_digest(data) not in (proposed, pointer.full_sha256)):
+        raise _OutsideEdit(pointer.locator, pointer.full_sha256, data)
+    return state
+
+
+def _edit_conflict(edit: _OutsideEdit, *, locator: str, digest: str,
+                   version: int, then: str,
+                   blocked: bool = False) -> dict[str, Any]:
+    """The envelope fields for an outside edit.  ``locator``, ``digest`` and
+    ``version`` name the pending version.  ``blocked``: an unfinished
+    publication must end before other text can be captured."""
+    actions = ["to keep the pending version: move the edited file to another "
+               "name, then %s" % then]
+    if edit.new_text and not blocked:
+        actions.insert(0, "to keep the edit or a merge: save the wanted text "
+                          "in the edited file, then capture that text under "
+                          "this key")
+    return {
+        "ok": False,
+        "completed": False,
+        "pointer": {"status": "conflict", "reason": "external-edit",
+                    "detail": str(edit)},
+        "conflict": {
+            "locator": edit.locator,
+            "expected_digest": edit.expected,
+            "actual_digest": edit.actual,
+            "pending": {"locator": locator, "digest": digest,
+                        "version": version},
+        },
+        "next_actions": actions,
+    }
+
+
+def _link_checked(conn, client, *, namespace: str,
+                  expected_row_id: str | None,
+                  withdrawn_row_id: str | None, **fields) -> dict:
+    """``link_pointer`` after a last compare of the note that it supersedes
+    or confirms (a live pointer that already has these bytes).
+
+    The embedding is prepared first, so only the link transaction lies
+    between the compare and the commit.  ``client`` None: no compare."""
+    store_knowledge = _storelib_knowledge()
+    live = prepared = None
+    if client is not None:
+        # link_pointer reports a corrupt pointer itself.
+        with contextlib.suppress(store_knowledge.KnowledgeError):
+            live = store_knowledge.get_pointer(
+                conn, namespace, fields["target"], fields["key"])
+    if live is not None:
+        if live.full_sha256 == fields["full_sha256"]:
+            _refuse_outside_edit(client, live, live.full_sha256)
+        elif live.row_id == expected_row_id:
+            prepared = store_knowledge.prepare_link_pointer_embedding(
+                conn, **fields)
+            _refuse_outside_edit(client, live, fields["full_sha256"])
+    return store_knowledge.link_pointer(
+        conn, namespace=namespace, expected_row_id=expected_row_id,
+        withdrawn_row_id=withdrawn_row_id,
+        _prepared_embedding=prepared, **fields)
 
 
 # ---------------------------------------------------------------------------
@@ -515,9 +635,91 @@ def capture(*, target_id: str, logical_key: str, text: str,
             "summary must be at most %d characters (got %d); shorten it"
             % (summary_cap, len(note_summary)))
     ref = _ref_for(target_id, logical_key)
+    store_knowledge = _storelib_knowledge()
+    client = open_target(target, env=config.env)
 
-    # 2. Durable intent BEFORE the create.
-    tracked_journal = _journal_record(
+    def _capture_envelope(number: int, *, existed: bool,
+                          published: bool) -> dict[str, Any]:
+        return {
+            "target": target_id,
+            "key": logical_key,
+            "ref": ref,
+            "locator": document.locator,
+            "digest": document.digest,
+            "version": number,
+            "existed_match": existed,
+            "mode": mode,
+            "namespace": namespace,
+            # The immutable version exists at the target; ok / completed
+            # say whether the POINTER landed.
+            "doc_published": published,
+        }
+
+    def _capture_conflict(edit: _OutsideEdit, number: int, *,
+                          existed: bool = False) -> dict[str, Any]:
+        latest = journal.entry_for(target_id, logical_key, namespace)
+        published = False
+        with contextlib.suppress(_TargetError):
+            published = (content_digest(client.read(document.locator))
+                         == document.digest)
+        # A quarantined attempt for these bytes is resumed by retry only.
+        then = ("run knowledge retry" if latest is not None
+                and withdrawn is None
+                and (latest.state, latest.digest) == (
+                    "quarantined", document.digest)
+                else "repeat this capture")
+        return {
+            **_capture_envelope(number, existed=existed, published=published),
+            **_edit_conflict(
+                edit, locator=document.locator, digest=document.digest,
+                version=number, then=then,
+                blocked=(latest is not None
+                         and latest.state not in TERMINAL_STATES)),
+            "journal_state": latest.state if latest is not None else None,
+        }
+
+    # 1b. What this publication replaces.  Compared before anything is
+    #     written, so a conflict here leaves no journal entry and no stake.
+    watched = mode == "local" and target.kind == "markdown"
+    live = withdrawn = previous_note = None
+    withdrawn_row_id = None  # the link refuses a withdrawal not seen here
+    first_version = 1
+    if mode == "local" and conn is not None:
+        # A corrupt pointer store is refused with its cause at step 3.
+        with contextlib.suppress(store_knowledge.KnowledgeError):
+            live = store_knowledge.get_pointer(
+                conn, namespace, target_id, logical_key)
+            if live is None:
+                withdrawn = store_knowledge.last_withdrawn_pointer(
+                    conn, namespace, target_id, logical_key)
+        if withdrawn is not None:
+            withdrawn_row_id = withdrawn.row_id
+            previous_note = "retired"
+            if withdrawn.full_sha256 != document.digest:
+                # New text: a publication, not a reversal.  A version number
+                # stays bound to one digest.
+                first_version = withdrawn.version + 1
+                # An unfinished entry of the withdrawn text must not block
+                # the key: its pointer is dead.  If a restore of it runs at
+                # this moment, the pointer CAS still lets only one win.
+                _journal_quarantine(
+                    journal, target_id=target_id, logical_key=logical_key,
+                    namespace=namespace, digest=withdrawn.full_sha256)
+                withdrawn = None
+        elif live is not None and watched:
+            try:
+                previous_note = _refuse_outside_edit(
+                    client, live, document.digest)
+            except _OutsideEdit as exc:
+                return _capture_conflict(
+                    exc, live.version + (live.full_sha256 != document.digest))
+            except _TargetError as exc:
+                raise WorkflowError(str(exc)) from exc
+
+    # 2. Durable intent BEFORE the create.  A withdrawn text gets none:
+    #    nothing will be linked, and a quarantined entry must not stop the
+    #    capture that puts its missing file back.
+    tracked_journal = None if withdrawn is not None else _journal_record(
         journal, target_id=target_id, logical_key=logical_key,
         locator=document.locator, digest=document.digest,
         namespace=namespace,
@@ -532,24 +734,28 @@ def capture(*, target_id: str, logical_key: str, text: str,
     #    silently re-observing a pointer another writer has advanced (a
     #    moved pointer then means an honest cas_stale — never a silent
     #    supersede of a newer publication).
-    store_knowledge = _storelib_knowledge()
     expected_row_id: str | None = None
-    version = 1
+    version = first_version
     cap_status: str | None = None
     cap_detail: str | None = None
     prior_intent = (delivery.get_intent(ref, namespace=namespace)
                     if delivery is not None else None)
+    held = prior_intent  # the delivery record this command saw or wrote last
     # A staked sidecar stake is PRESERVED verbatim across retries even
     # when the journal already reached applied for this digest: the
     # attempt's own verdict is only provable against the AUTHORITATIVE
     # pointer (exact version+digest+locator — see the cas_stale
     # reconciliation below); a pointer another writer moved is never
     # silently superseded by a re-observation.
-    if (prior_intent is not None
+    if withdrawn is not None:
+        version = withdrawn.version  # no stake: nothing will be linked
+    elif (prior_intent is not None
             and prior_intent.get("digest") == document.digest
             and prior_intent.get("staked")
-            and prior_intent.get("state") not in _STAKE_SPENT_STATES):
+            and prior_intent.get("state") not in _STAKE_SPENT_STATES
+            and withdrawn_row_id is None):
         # Fixed stake from the first attempt (crash/retry): reuse verbatim.
+        # Not after a withdrawal: its row is dead, or its number is taken.
         stake_row = prior_intent.get("expected_row_id")
         expected_row_id = str(stake_row) if stake_row else None
         try:
@@ -577,6 +783,34 @@ def capture(*, target_id: str, logical_key: str, text: str,
                 version = (current_pointer.version
                            if current_pointer.full_sha256 == document.digest
                            else current_pointer.version + 1)
+                latest = journal.entry_for(target_id, logical_key, namespace)
+                if (previous_note == "current" and prior_intent is not None
+                        and latest is not None
+                        and latest.state == "applied"
+                        and {document.digest} == {
+                            current_pointer.full_sha256, latest.digest,
+                            prior_intent.get("digest")}
+                        and (current_pointer.row_id, version) == (
+                            prior_intent.get("row_id"),
+                            prior_intent.get("version"))):
+                    # File, pointer and generation all match the recorded
+                    # publication: nothing to replace, nothing to write.
+                    return {
+                        **_capture_envelope(version, existed=True,
+                                            published=True),
+                        "ok": True,
+                        "completed": True,
+                        "unchanged": True,
+                        "previous_note": previous_note,
+                        "pointer": {
+                            "status": "noop",
+                            "row_id": current_pointer.row_id,
+                            "previous_row_id": current_pointer.row_id,
+                            "replaced_unverified": 0,
+                        },
+                        "journal_state": latest.state,
+                        "journal_tracked": tracked_journal is not None,
+                    }
         else:
             from knowledge.delivery import (  # noqa: PLC0415
                 hub_capability_status)
@@ -608,19 +842,37 @@ def capture(*, target_id: str, logical_key: str, text: str,
                                else known_version + 1)
         # The stake outlives a crash at ANY later point: durable BEFORE
         # the create, keyed by the FULL identity (namespace|ref).
-        delivery.set_intent(ref=ref, namespace=namespace, fields={
-            "target": target_id, "key": logical_key, "namespace": namespace,
-            "digest": document.digest, "locator": document.locator,
-            "version": version, "expected_row_id": expected_row_id,
-            "row_id": None, "state": "staked", "op_id": None,
-            "staked": True,
-        })
+        held = delivery.set_intent(
+            ref=ref, namespace=namespace, present=prior_intent, fields={
+                "target": target_id, "key": logical_key,
+                "namespace": namespace,
+                "digest": document.digest, "locator": document.locator,
+                "version": version, "expected_row_id": expected_row_id,
+                "row_id": None, "state": "staked", "op_id": None,
+                "staked": True,
+            })
+        if held is None:
+            raise WorkflowError(
+                "another command changed the delivery record of this note "
+                "meanwhile; nothing was published: if another capture of "
+                "this note is unfinished, repeat that one first, then repeat "
+                "this capture")
 
     # 4. Immutable create (readback-verified inside the target client).
-    client = open_target(target, env=config.env)
     try:
         create_result: CreateResult = client.create(document)
-    except (_TargetError, _DocConflictError) as exc:
+    except _DocConflictError as exc:
+        # Other bytes are in the note's own place.  Nothing was published;
+        # the intent stays, and the same capture resumes it.
+        found = None
+        if watched:
+            with contextlib.suppress(_TargetError):
+                found = client.read(document.locator)
+        if found is None:
+            raise WorkflowError(str(exc)) from exc
+        return _capture_conflict(
+            _OutsideEdit(document.locator, document.digest, found), version)
+    except _TargetError as exc:
         # A create failure arrives TYPED (every I/O failure inside
         # documents.create is converted to a TargetError subclass — a raw
         # OSError never reaches here), so this one handler covers the
@@ -631,31 +883,39 @@ def capture(*, target_id: str, logical_key: str, text: str,
         raise WorkflowError(str(exc)) from exc
     _journal_mark(tracked_journal, target_id=target_id,
                   logical_key=logical_key, state="doc_verified",
-                  namespace=namespace)
+                  namespace=namespace, digest=document.digest)
 
-    envelope: dict[str, Any] = {
-        "target": target_id,
-        "key": logical_key,
-        "ref": ref,
-        "locator": document.locator,
-        "digest": document.digest,
-        "version": version,
-        "existed_match": bool(create_result.existed_match),
-        "mode": mode,
-        "namespace": namespace,
-        # The immutable version exists at the target from here on; ok /
-        # completed below say whether the POINTER landed.
-        "doc_published": True,
-    }
+    envelope = _capture_envelope(
+        version, existed=bool(create_result.existed_match), published=True)
+
+    def _retired_reply(row_id: str) -> dict[str, Any]:
+        """Only the owner reverses a retirement (knowledge reconcile).  A
+        repeated capture puts a missing file back and says so."""
+        latest = journal.entry_for(target_id, logical_key, namespace)
+        return {
+            **envelope,
+            "ok": False,
+            "completed": False,
+            "previous_note": "retired",
+            "pointer": {"status": "retired", "row_id": row_id,
+                        "detail": "the pointer to this version was "
+                                  "retired; nothing was linked"},
+            "journal_state": latest.state if latest is not None else None,
+            "next_actions": ["run knowledge reconcile for this key"],
+        }
 
     # 5. The pointer.
     if mode == "local":
+        envelope["previous_note"] = previous_note
+        if withdrawn is not None:
+            return _retired_reply(withdrawn.row_id)
         _journal_mark(tracked_journal, target_id=target_id,
                       logical_key=logical_key, state="pointer_queued",
-                      namespace=namespace)
+                      namespace=namespace, digest=document.digest)
         try:
-            result = store_knowledge.link_pointer(
+            result = _link_checked(
                 conn,
+                client if watched else None,
                 namespace=namespace,
                 target=target_id,
                 key=logical_key,
@@ -664,7 +924,32 @@ def capture(*, target_id: str, logical_key: str, text: str,
                 full_sha256=document.digest,
                 summary=note_summary,
                 expected_row_id=expected_row_id,
+                withdrawn_row_id=withdrawn_row_id,
             )
+        except _TargetError as exc:
+            raise WorkflowError(str(exc)) from exc
+        except _OutsideEdit as exc:
+            if exc.locator == document.locator:
+                # The pointer already has this text and no retry is needed:
+                # the intent stays, and the same capture resumes it.
+                return _capture_conflict(
+                    exc, version, existed=bool(create_result.existed_match))
+            # Edited after the first compare.  Like a stale stake: terminal
+            # for this attempt, and `knowledge retry` can still land it.
+            delivery.set_intent(ref=ref, namespace=namespace, fields={
+                "target": target_id, "key": logical_key,
+                "namespace": namespace,
+                "digest": document.digest, "locator": document.locator,
+                "version": version, "expected_row_id": expected_row_id,
+                "row_id": None, "state": "cas_stale", "op_id": None,
+                "staked": True,
+            })
+            _journal_quarantine(
+                tracked_journal, target_id=target_id,
+                logical_key=logical_key, namespace=namespace,
+                digest=document.digest)
+            return _capture_conflict(
+                exc, version, existed=bool(create_result.existed_match))
         except store_knowledge.KnowledgePointerCasError as exc:
             # Crash-window reconciliation: a stale CAS against a pointer
             # that EXACTLY matches what THIS attempt sent means our link
@@ -683,7 +968,7 @@ def capture(*, target_id: str, logical_key: str, text: str,
                              locator=document.locator):
                 _journal_mark(tracked_journal, target_id=target_id,
                               logical_key=logical_key, state="applied",
-                              namespace=namespace)
+                              namespace=namespace, digest=document.digest)
                 delivery.set_intent(ref=ref, namespace=namespace, fields={
                     "target": target_id, "key": logical_key,
                     "namespace": namespace,
@@ -703,6 +988,32 @@ def capture(*, target_id: str, logical_key: str, text: str,
                     "journal_tracked": tracked_journal is not None,
                 })
                 return envelope
+            retired = None
+            if isinstance(exc, store_knowledge.KnowledgePointerWithdrawnError):
+                retired = store_knowledge.last_withdrawn_pointer(
+                    conn, namespace, target_id, logical_key)
+            if (retired is not None
+                    and retired.full_sha256 == document.digest):
+                version = envelope["version"] = retired.version
+                delivery.set_intent(ref=ref, namespace=namespace, fields={
+                    "target": target_id, "key": logical_key,
+                    "namespace": namespace,
+                    "digest": document.digest, "locator": document.locator,
+                    "version": version, "expected_row_id": None,
+                    "row_id": None, "state": "rejected", "op_id": None,
+                    "staked": False,
+                })
+                _journal_quarantine(
+                    tracked_journal, target_id=target_id,
+                    logical_key=logical_key, namespace=namespace,
+                    digest=document.digest)
+                return _retired_reply(retired.row_id)
+            if retired is not None:
+                # New text: the stake that a capture after the withdrawal
+                # would take.  The retry checks the withdrawal once more.
+                expected_row_id, version = None, retired.version + 1
+                envelope.update(version=version,
+                                next_actions=["run knowledge retry"])
             entry = journal.entry_for(target_id, logical_key, namespace)
             envelope.update({
                 "ok": False,
@@ -720,10 +1031,12 @@ def capture(*, target_id: str, logical_key: str, text: str,
             # Terminal, never ACTIVE-forever: the stale CAS is final for
             # THIS attempt (guard: an entry another writer already drove
             # to applied, or a newer attempt's entry, is untouched).
-            envelope["journal_state"] = _journal_quarantine(
+            ended = _journal_quarantine(
                 tracked_journal, target_id=target_id,
                 logical_key=logical_key, namespace=namespace,
-                digest=document.digest) or envelope["journal_state"]
+                digest=document.digest)
+            if tracked_journal is not None:
+                envelope["journal_state"] = ended
             return envelope
         except store_knowledge.KnowledgePointerConflict as exc:
             entry = journal.entry_for(target_id, logical_key, namespace)
@@ -740,10 +1053,12 @@ def capture(*, target_id: str, logical_key: str, text: str,
                 "version": version, "expected_row_id": expected_row_id,
                 "row_id": None, "state": "conflict", "op_id": None, "staked": True,
             })
-            envelope["journal_state"] = _journal_quarantine(
+            ended = _journal_quarantine(
                 tracked_journal, target_id=target_id,
                 logical_key=logical_key, namespace=namespace,
-                digest=document.digest) or envelope["journal_state"]
+                digest=document.digest)
+            if tracked_journal is not None:
+                envelope["journal_state"] = ended
             return envelope
         except ValueError as exc:
             # F-001 defense-in-depth: CapturePolicyRefusal (or any other
@@ -760,7 +1075,7 @@ def capture(*, target_id: str, logical_key: str, text: str,
                 "(the attempt has been quarantined)" % str(exc)) from exc
         _journal_mark(tracked_journal, target_id=target_id,
                       logical_key=logical_key, state="applied",
-                      namespace=namespace)
+                      namespace=namespace, digest=document.digest)
         delivery.set_intent(ref=ref, namespace=namespace, fields={
             "target": target_id, "key": logical_key, "namespace": namespace,
             "digest": document.digest, "locator": document.locator,
@@ -792,13 +1107,38 @@ def capture(*, target_id: str, logical_key: str, text: str,
     if cap_status is None:
         cap_status, cap_detail = hub_capability_status(http)
     entry = journal.entry_for(target_id, logical_key, namespace)
+
+    def _record_delivery(state: str, *, op_id: str | None = None,
+                         row_id: str | None = None,
+                         number: int | None = None) -> dict[str, Any]:
+        """Replace the delivery record unless another capture owns it now: the
+        stake of that one must survive, or its resume loses the CAS.  Returns
+        the reply fields that report a record left alone."""
+        nonlocal held
+        written = delivery.set_intent(
+            ref=ref, namespace=namespace, present=held, fields={
+                "target": target_id, "key": logical_key,
+                "namespace": namespace,
+                "digest": document.digest, "locator": document.locator,
+                "version": version if number is None else number,
+                "expected_row_id": expected_row_id,
+                "row_id": row_id, "state": state, "op_id": op_id,
+                "staked": True,
+            })
+        if written is not None:
+            held = written
+            return {}
+        actions = ["if the other capture of this note is unfinished, repeat "
+                   "it"]
+        if state not in ("applied", "queued"):
+            actions.append("then capture this text again if it must still "
+                           "replace the note")
+        return {"warning": "the delivery record of this note belongs to "
+                           "another capture and was not changed",
+                "next_actions": actions}
+
     if cap_status != "supported":
-        delivery.set_intent(ref=ref, namespace=namespace, fields={
-            "target": target_id, "key": logical_key, "namespace": namespace,
-            "digest": document.digest, "locator": document.locator,
-            "version": version, "expected_row_id": expected_row_id,
-            "row_id": None, "state": "pending", "op_id": None, "staked": True,
-        })
+        envelope.update(_record_delivery("pending"))
         envelope.update({
             # The version IS published (doc_published) but the workflow is
             # NOT complete: ok/completed stay false until the pointer
@@ -830,13 +1170,8 @@ def capture(*, target_id: str, logical_key: str, text: str,
     })
     _journal_mark(tracked_journal, target_id=target_id,
                   logical_key=logical_key, state="pointer_queued",
-                  namespace=namespace)
-    delivery.set_intent(ref=ref, namespace=namespace, fields={
-        "target": target_id, "key": logical_key, "namespace": namespace,
-        "digest": document.digest, "locator": document.locator,
-        "version": version, "expected_row_id": expected_row_id,
-        "row_id": None, "state": "queued", "op_id": queued["op_id"], "staked": True,
-    })
+                  namespace=namespace, digest=document.digest, ended_ok=True)
+    _record_delivery("queued", op_id=queued["op_id"])
     # Best-effort immediate delivery through the SHARED flush (the same
     # reconciliation as the standalone ``knowledge flush``): the drain may
     # carry EARLIER queued entries from this store too, and every one of
@@ -886,35 +1221,24 @@ def capture(*, target_id: str, logical_key: str, text: str,
     if pointer_status == "applied":
         _journal_mark(tracked_journal, target_id=target_id,
                       logical_key=logical_key, state="applied",
-                      namespace=namespace)
+                      namespace=namespace, digest=document.digest,
+                      ended_ok=True)
         receipt = delivery.receipts().get(queued["op_id"]) or {}
-        prior_row = (delivery.get_intent(ref, namespace=namespace)
-                     or {}).get("row_id")
-        landed_row = (receipt.get("row_id") if receipt.get("row_id")
-                      is not None else prior_row)
-        delivery.set_intent(ref=ref, namespace=namespace, fields={
-            "target": target_id, "key": logical_key, "namespace": namespace,
-            "digest": document.digest, "locator": document.locator,
-            "version": (int(_field(reconciled_row, "version") or 0)
-                        if reconciled_row is not None
-                        else receipt.get("version", version)),
-            "expected_row_id": expected_row_id,
-            "row_id": landed_row,
-            "state": "applied",
-            "staked": True,
-            "op_id": queued["op_id"],
-        })
+        landed_row = receipt.get("row_id")
+        if landed_row is None:
+            # Only from the record of this op: never another capture's row.
+            recorded = delivery.get_intent(ref, namespace=namespace) or {}
+            if recorded.get("op_id") == queued["op_id"]:
+                landed_row = recorded.get("row_id")
+        envelope.update(_record_delivery(
+            "applied", op_id=queued["op_id"], row_id=landed_row,
+            number=(int(_field(reconciled_row, "version") or 0)
+                    if reconciled_row is not None
+                    else receipt.get("version", version))))
     else:
-        delivery.set_intent(ref=ref, namespace=namespace, fields={
-            "target": target_id, "key": logical_key, "namespace": namespace,
-            "digest": document.digest, "locator": document.locator,
-            "version": version, "expected_row_id": expected_row_id,
-            "row_id": None,
-            "state": ("cas_stale"
-                      if receipt_error == "pointer_cas_stale"
-                      else pointer_status),
-            "op_id": queued["op_id"], "staked": True,
-        })
+        envelope.update(_record_delivery(
+            "cas_stale" if receipt_error == "pointer_cas_stale"
+            else pointer_status, op_id=queued["op_id"]))
         if pointer_status == "rejected":
             # The queue entry is already gone (the flush removed it with
             # its receipt), so a later flush can never quarantine it: the
@@ -946,7 +1270,9 @@ def capture(*, target_id: str, logical_key: str, text: str,
             **({"reconciled_after_rejection": True}
                if reconciled_row is not None else {}),
         },
-        "journal_state": entry.state if entry is not None else None,
+        # None also when the latest entry is for the text of another capture.
+        "journal_state": (entry.state if entry is not None
+                          and entry.digest == document.digest else None),
         "journal_tracked": tracked_journal is not None,
     })
     return envelope
@@ -1162,7 +1488,7 @@ def retry(*, target_id: str, logical_key: str,
         # (set_intent REPLACES the record rather than merging, so the
         # surviving fields are copied from the intent read at selection
         # time).  Flush's rejection reconciliation keys on the intent's
-        # op_id (_attempt_is_current): without this re-pointing, a retry
+        # op_id (_record_attempt): without this re-pointing, a retry
         # op rejected for a NON-CAS cause cannot update the intent, and
         # the original cas_stale stake stays selectable forever — an
         # endless re-enqueue loop that never surfaces the rejection
@@ -1188,7 +1514,8 @@ def retry(*, target_id: str, logical_key: str,
     try:
         from knowledge.documents import open_target  # noqa: PLC0415
 
-        reader = open_target(_require_target(config, target_id))
+        target = _require_target(config, target_id)
+        reader = open_target(target)
         staked_bytes = reader.read(locator)
     except Exception as exc:  # noqa: BLE001 - typed, content-free
         return _refusal(
@@ -1204,14 +1531,59 @@ def retry(*, target_id: str, logical_key: str,
             "nothing linked" % locator)
     op_id = new_op_id()
     store_knowledge = _storelib_knowledge()
+
+    def _withdrawn_now():
+        return store_knowledge.last_withdrawn_pointer(
+            conn, namespace, target_id, logical_key)
+
+    def _retired_refusal(row_id: str) -> dict:
+        return _refusal(
+            "retry refused: the pointer to this text was retired; nothing "
+            "linked",
+            envelope={"pointer": {"status": "retired", "row_id": row_id},
+                      "next_actions": [
+                          "run knowledge reconcile for this key"]})
+
+    withdrawn = None
+    # link_pointer reports a corrupt pointer itself.
+    with contextlib.suppress(store_knowledge.KnowledgeError):
+        if store_knowledge.get_pointer(
+                conn, namespace, target_id, logical_key) is None:
+            withdrawn = _withdrawn_now()
+    if withdrawn is not None and withdrawn.full_sha256 == digest:
+        return _retired_refusal(withdrawn.row_id)
+    # The expected row was withdrawn, and this is other text: no row is left
+    # to advance, and the staked version is already the next one.
+    expected = (None if expected_row_id is None or (
+        withdrawn is not None and withdrawn.row_id == str(expected_row_id))
+        else str(expected_row_id))
     try:
-        landed = store_knowledge.link_pointer(
-            conn, namespace=namespace, target=target_id,
+        landed = _link_checked(
+            conn, reader if target.kind == "markdown" else None,
+            namespace=namespace, target=target_id,
             key=logical_key, version=version, full_sha256=digest,
             summary=(original.summary
                      or _default_summary_text(logical_key)),
-            expected_row_id=(str(expected_row_id)
-                             if expected_row_id else None))
+            expected_row_id=expected or None,
+            withdrawn_row_id=withdrawn.row_id if withdrawn else None)
+    except _TargetError as exc:
+        return _refusal("retry refused: the current note could not be "
+                        "checked (%s); nothing linked" % exc)
+    except _OutsideEdit as exc:
+        # A retry reads its own version back: when that is the edited file,
+        # the recorded text must be in its place again.
+        return _refusal(
+            "retry refused: %s; nothing linked" % exc,
+            envelope=_edit_conflict(
+                exc, locator=locator, digest=digest, version=version,
+                then=("put the recorded text in its place and "
+                      if exc.locator == locator else "")
+                + "run knowledge retry again"))
+    except store_knowledge.KnowledgePointerWithdrawnError as exc:
+        withdrawn = _withdrawn_now()
+        if withdrawn is not None and withdrawn.full_sha256 == digest:
+            return _retired_refusal(withdrawn.row_id)
+        return _refusal("retry refused: %s; run knowledge retry again" % exc)
     except store_knowledge.KnowledgePointerCasError as exc:
         # Post-link crash reconciliation (FB-002): the CAS refused, but
         # the AUTHORITATIVE pointer may EXACTLY match what THIS retry
@@ -1572,6 +1944,249 @@ def check(*, target_id: str, logical_key: str, locator: str | None = None,
 
 
 # ---------------------------------------------------------------------------
+# reconcile (#632): name the state of one note; reverse a retirement
+
+_RECONCILE_PREFIX = "zmem-knowledge-reconcile-v1:"
+
+
+def _still_admitted(target_id: str, logical_key: str, data: bytes) -> bool:
+    """The note still passes the screen that every publication passes."""
+    try:
+        prepare_document(target_id, logical_key, data.decode("utf-8"))
+    except (DocumentRejected, UnicodeDecodeError):
+        return False
+    return True
+
+
+def _reconcile_token(conn, *facts: Any) -> str:
+    """Bind a confirmation to this store and to the facts it was shown for.
+    A restored pointer is live, so its token cannot match again."""
+    from storelib import generation  # noqa: PLC0415
+
+    row = conn.execute("SELECT value FROM meta WHERE key=?",
+                       (generation.INCARNATION_KEY,)).fetchone()
+    return _RECONCILE_PREFIX + content_digest(json.dumps(
+        [row[0] if row else "", *facts],
+        separators=(",", ":")).encode("ascii"))
+
+
+def _reconcile_actions(state: str, note: str | None, restorable: bool,
+                       quarantined: bool) -> list[str]:
+    """What the owner can safely do next; empty when nothing is open."""
+    move = "move the edited file to another name"
+    actions = []
+    if state == "interrupted":
+        actions = ["repeat the interrupted capture with the same text"]
+    elif state == "edited":
+        actions = ["to keep the edit: capture the text of the edited file "
+                   "under this key",
+                   "to keep the recorded version: %s, then capture the "
+                   "recorded text again" % move]
+    elif state == "absent":
+        actions = ["put the file back, or capture the same text again"]
+    elif restorable:
+        actions = ["to bring the pointer back: repeat this command with "
+                   "--confirm and the token"]
+    elif state == "retired" and note in ("edited", "absent"):
+        actions = ["%scapture the retired text again to put the file back, "
+                   "then repeat this command"
+                   % (move + ", then " if note == "edited" else "")]
+    elif state == "retired":
+        actions = ["this version cannot be brought back: capture a screened "
+                   "text under this key"]
+    if quarantined and state in ("current", "edited", "absent"):
+        actions.append("to publish the pending version: %srun knowledge retry"
+                       % (move + ", then " if state == "edited" else ""))
+    return actions
+
+
+def reconcile(*, conn, target_id: str, logical_key: str,
+              namespace: str = _DEFAULT_NAMESPACE, config=None,
+              confirm: str | None = None, apply: bool = False,
+              env: Mapping[str, str] | None = None) -> dict[str, Any]:
+    """Name the state of one note; with a matching token, reverse a
+    retirement.  Local profile only.
+
+    ``state``: ``current``, ``edited``, ``absent`` (live pointer, no file),
+    ``retired`` (a secret rescan withdrew the pointer), ``restored`` (live
+    again after that), ``interrupted`` (unfinished publication) or
+    ``unlinked``.
+    Writes nothing unless ``apply`` is set and ``confirm`` equals the token
+    for the facts as they are now.  A note file is never written, moved or
+    removed.
+
+    A restore is recorded like a capture: an ACTIVE journal entry and a stake
+    come before the link.  After a stop before the link this command gives a
+    new token; after a stop behind it the same capture completes the records.
+    """
+    if config is None:
+        from knowledge.config import load_knowledge_config  # noqa: PLC0415
+
+        config = load_knowledge_config(env=env)
+    target = _require_target(config, target_id)
+    _admit_namespace(namespace)
+    namespace = namespace.strip()
+    store_knowledge = _storelib_knowledge()
+    # default_journal() would create the sidecar directory; an existing
+    # journal already has its lock file.
+    journal_path = default_journal_path()
+    journal = KnowledgeJournal(journal_path)
+    entry = (journal.entry_for(target_id, logical_key, namespace)
+             if journal_path.is_file() else None)
+    try:
+        live = store_knowledge.get_pointer(
+            conn, namespace, target_id, logical_key)
+        last = store_knowledge.last_withdrawn_pointer(
+            conn, namespace, target_id, logical_key)
+        shown = live or last
+        client = open_target(target, env=config.env)
+        note, data = (_note_state(client, shown)
+                      if shown is not None else (None, None))
+    except (store_knowledge.KnowledgeError, _TargetError) as exc:
+        raise WorkflowError(str(exc)) from exc
+
+    unfinished = entry is not None and entry.state not in TERMINAL_STATES
+    if unfinished and (live is not None or last is None
+                       or entry.digest != last.full_sha256):
+        state = "interrupted"
+    elif live is None:
+        state = "retired" if last is not None else "unlinked"
+    elif note != "current":
+        state = str(note)
+    elif last is not None and (last.version, last.full_sha256) == (
+            live.version, live.full_sha256):
+        # An advance changes the version: this one was withdrawn before.
+        state = "restored"
+    else:
+        state = "current"
+
+    restorable = (state == "retired" and note == "current"
+                  and _still_admitted(target_id, logical_key, data))
+    token = (_reconcile_token(
+        conn, namespace, target_id, logical_key, "restore-pointer",
+        shown.row_id, shown.version, shown.full_sha256,
+        entry.seq if entry else None, entry.state if entry else None)
+        if restorable else None)
+
+    report: dict[str, Any] = {
+        "ok": True,
+        "operation": "knowledge-reconcile",
+        "applied": False,
+        "target": target_id,
+        "key": logical_key,
+        "namespace": namespace,
+        "state": state,
+        "note": note,
+        "pointer": (None if shown is None else {
+            "live": live is not None, "row_id": shown.row_id,
+            "version": shown.version, "locator": shown.locator,
+            "expected_digest": shown.full_sha256,
+            "actual_digest": (None if data is None
+                              else content_digest(data))}),
+        "journal": (None if entry is None else {
+            "seq": entry.seq, "state": entry.state,
+            "locator": entry.locator, "digest": entry.digest}),
+        "action": "restore-pointer" if restorable else None,
+        "confirm": token,
+        "next_actions": _reconcile_actions(
+            state, note, restorable,
+            entry is not None and entry.state == "quarantined"),
+    }
+    if confirm is not None and confirm != token:
+        # No new token here: the owner reads a new preview first.
+        return {**report, "ok": False, "error": "stale_confirmation",
+                "action": None, "confirm": None,
+                "next_actions": ["nothing was changed: run the preview "
+                                 "again"]}
+    if confirm is None or not apply:
+        return report
+
+    from knowledge.delivery import (  # noqa: PLC0415
+        KnowledgeDelivery, default_delivery_path)
+
+    delivery = KnowledgeDelivery(default_delivery_path())
+    ref = _ref_for(target_id, logical_key)
+    fields = {"target": target_id, "key": logical_key,
+              "version": shown.version, "locator": shown.locator,
+              "full_sha256": shown.full_sha256, "summary": shown.summary}
+
+    def _record_intent(present: dict | None, state: str,
+                       row_id: str | None = None) -> dict | None:
+        # Only over the record this command saw or wrote last: the stake of
+        # another capture must survive, or its resume loses the CAS.
+        return delivery.set_intent(
+            ref=ref, namespace=namespace, present=present, fields={
+                "target": target_id, "key": logical_key,
+                "namespace": namespace,
+                "digest": shown.full_sha256, "locator": shown.locator,
+                "version": shown.version, "expected_row_id": None,
+                "row_id": row_id, "state": state, "op_id": None,
+                "staked": state != "rejected",
+            })
+
+    try:
+        prepared = store_knowledge.prepare_link_pointer_embedding(
+            conn, **fields)
+    except ValueError as exc:
+        raise WorkflowError(str(exc)) from exc
+    # An unreadable sidecar refuses here, before the first write.  The ACTIVE
+    # entry does not keep a capture of new text out: that one quarantines it
+    # and records its own stake.  So every later write checks whose record is
+    # there, and the pointer CAS lets only one of the two win.
+    intent = delivery.get_intent(ref, namespace=namespace)
+    entry = journal.record_retry(
+        target_id=target_id, logical_key=logical_key,
+        locator=shown.locator, digest=shown.full_sha256,
+        namespace=namespace, summary=shown.summary,
+        retry_ref=(entry.retry_ref if unfinished
+                   else entry.seq if entry else None),
+        state="pointer_queued", latest=entry)
+    try:
+        staked = _record_intent(intent, "staked")
+        if staked is None:
+            raise WorkflowError(
+                "another capture of this note started during the restore; "
+                "the pointer was not linked: run the preview again")
+        intent = staked
+        if _note_state(client, shown)[0] != "current":
+            raise WorkflowError(
+                "the note file changed during the restore; the pointer was "
+                "not linked: run the preview again")
+        landed = store_knowledge.link_pointer(
+            conn, namespace=namespace, expected_row_id=None,
+            withdrawn_row_id=shown.row_id,
+            _prepared_embedding=prepared, **fields)
+    except (ValueError, _TargetError, WorkflowError) as exc:
+        _journal_quarantine(journal, target_id=target_id,
+                            logical_key=logical_key, namespace=namespace,
+                            digest=shown.full_sha256)
+        _record_intent(intent, "rejected")
+        raise WorkflowError(str(exc)) from exc
+
+    # The pointer is live from here on: a record that fails is a warning.
+    journal_state, extra = None, {}
+    try:
+        _journal_mark(journal, target_id=target_id, logical_key=logical_key,
+                      state="applied", namespace=namespace,
+                      digest=shown.full_sha256)
+        journal_state = "applied"
+        _record_intent(intent, "applied", landed["row_id"])
+    except (RuntimeError, OSError) as exc:  # LockError has no closer base
+        extra = {
+            "warning": "the pointer is live, but its records are incomplete "
+                       "(%s)" % exc.__class__.__name__,
+            "next_actions": ["capture the same text once to complete the "
+                             "records; if another capture of this note is "
+                             "unfinished, repeat that one first"]}
+    return {**report, "applied": True, "state": "restored",
+            "pointer": {**report["pointer"], "live": True,
+                        "row_id": landed["row_id"]},
+            "journal": {"seq": entry.seq, "state": journal_state,
+                        "locator": entry.locator, "digest": entry.digest},
+            "action": None, "confirm": None, "next_actions": [], **extra}
+
+
+# ---------------------------------------------------------------------------
 # read-many: one ordered, byte-bounded batch over one store handle
 
 MAX_BATCH_NOTES = 32
@@ -1700,8 +2315,8 @@ def _batch_pointer(conn, namespace: str, target_id: str, key: str,
     try:
         pointer = store_knowledge.get_pointer(conn, namespace, target_id, key)
         if pointer is None:
-            if store_knowledge.is_pointer_retired(
-                    conn, namespace, target_id, key):
+            if store_knowledge.last_withdrawn_pointer(
+                    conn, namespace, target_id, key) is not None:
                 return ("retired", "pointer-retired")
             return ("missing", "no-pointer")
     except store_knowledge.KnowledgeError:
@@ -1899,14 +2514,16 @@ def flush(*, journal=None, delivery=None, http=None,
             return digest.lower()
         return _digest_from_chunks(record.get("fullhash"))
 
-    def _attempt_is_current(ref: str, ns: str, digest: str | None,
-                            op_id: str) -> bool:
-        """The intent still names THIS attempt (no newer capture replaced
-        the stake in the meantime)."""
+    def _record_attempt(ref: str, ns: str, digest: str | None, op_id: str,
+                        fields: Mapping[str, Any]) -> None:
+        """Write the intent only while it still names THIS attempt (no
+        newer capture replaced the stake in the meantime)."""
         current = delivery.get_intent(ref, namespace=ns)
-        return (current is None
+        if (current is None
                 or (current.get("digest") == digest
-                    and current.get("op_id") in (None, op_id)))
+                    and current.get("op_id") in (None, op_id))):
+            delivery.set_intent(ref=ref, namespace=ns, present=current,
+                                fields=fields)
 
     def _reconcile_applied(view: Mapping[str, Any], digest: str,
                            receipt: Mapping[str, Any]) -> None:
@@ -1917,17 +2534,18 @@ def flush(*, journal=None, delivery=None, http=None,
         if jentry is not None and jentry.digest == digest:
             if jentry.state == "doc_pending":
                 _journal_mark(journal, target_id=target, logical_key=key,
-                              state="doc_verified", namespace=entry_ns)
+                              state="doc_verified", namespace=entry_ns,
+                              digest=digest, ended_ok=True)
             if jentry.state in ("doc_pending", "doc_verified"):
                 _journal_mark(journal, target_id=target, logical_key=key,
-                              state="pointer_queued", namespace=entry_ns)
-            _journal_mark(journal, target_id=target, logical_key=key,
-                          state="applied", namespace=entry_ns)
-            reconciled.append(str(view["op_id"]))
-        ref = _ref_for(target, key)
-        if _attempt_is_current(ref, entry_ns, digest,
-                               str(view["op_id"])):
-            delivery.set_intent(ref=ref, namespace=entry_ns, fields={
+                              state="pointer_queued", namespace=entry_ns,
+                              digest=digest, ended_ok=True)
+            if _journal_mark(journal, target_id=target, logical_key=key,
+                             state="applied", namespace=entry_ns,
+                             digest=digest, ended_ok=True):
+                reconciled.append(str(view["op_id"]))
+        _record_attempt(
+            _ref_for(target, key), entry_ns, digest, str(view["op_id"]), {
                 "target": target, "key": key, "namespace": entry_ns,
                 "digest": digest,
                 "locator": str(view.get("locator", "")),
@@ -1952,10 +2570,8 @@ def flush(*, journal=None, delivery=None, http=None,
                                logical_key=key, namespace=entry_ns,
                                digest=digest) == "quarantined":
             quarantined.append(str(view["op_id"]))
-        ref = _ref_for(target, key)
-        if _attempt_is_current(ref, entry_ns, digest,
-                               str(view["op_id"])):
-            delivery.set_intent(ref=ref, namespace=entry_ns, fields={
+        _record_attempt(
+            _ref_for(target, key), entry_ns, digest, str(view["op_id"]), {
                 "target": target, "key": key, "namespace": entry_ns,
                 "digest": digest,
                 "locator": str(view.get("locator", "")),
@@ -2226,10 +2842,11 @@ def flush(*, journal=None, delivery=None, http=None,
             if retry_entry is not None and str(
                     receipt.get("status", "")) in ("committed", "duplicate"):
                 if retry_entry.state != "applied":
-                    journal.mark(target_id=retry_entry.target_id,
-                                 logical_key=retry_entry.logical_key,
-                                 state="applied",
-                                 namespace=retry_entry.namespace)
+                    _journal_mark(journal, target_id=retry_entry.target_id,
+                                  logical_key=retry_entry.logical_key,
+                                  state="applied",
+                                  namespace=retry_entry.namespace,
+                                  digest=retry_entry.digest, ended_ok=True)
                 # FB-017 rework (stage B objection): the committed receipt
                 # is authoritative for the retry's STAKE too — settle the
                 # matching cas_stale intent (state ``applied``, row_id
@@ -2522,6 +3139,9 @@ def status(*, target_id: str | None = None, logical_key: str | None = None,
                 }),
                 "rows": [{"row_id": r["row_id"],
                           "verified": r["verified"]} for r in rows],
+                "retired": (pointer is None
+                            and store_knowledge.last_withdrawn_pointer(
+                                conn, namespace, tid, key) is not None),
             })
     out["pointers"] = pointers
     if corruption:

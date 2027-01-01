@@ -473,6 +473,230 @@ class LocalCasTests(unittest.TestCase):
             conn.close()
 
 
+class WithdrawalWindowTests(unittest.TestCase):
+    """#632: a secret rescan withdraws the pointer while a local capture or a
+    retry runs.  The withdrawn text must not come back without the owner, and
+    the next command must work."""
+
+    WHO = {"target_id": "notes", "logical_key": "run-notes"}
+
+    class _Stop(BaseException):
+        """The process ends here."""
+
+    def _fresh(self):
+        self.env = _Env()
+        self.conn = _open_rw(self.env.store_path)
+        self.addCleanup(self.conn.close)
+
+    def _run(self, command, **extra):
+        return command(
+            **self.WHO, mode="local", conn=self.conn,
+            config=self.env.config(), journal=self.env.journal,
+            delivery=self.env.delivery, **extra)
+
+    def _save(self, text):
+        return self._run(workflow.capture, text=text)
+
+    def _live(self):
+        return store_knowledge.get_pointer(
+            self.conn, "user:global", "notes", "run-notes")
+
+    def _latest(self):
+        return self.env.journal.entry_for(
+            "notes", "run-notes", namespace="user:global")
+
+    def _end_pointer(self, withdraw=True):
+        other = _open_rw(self.env.store_path)
+        try:
+            row_id = store_knowledge.get_pointer(
+                other, "user:global", "notes", "run-notes").row_id
+            other.execute("BEGIN IMMEDIATE")
+            if withdraw:
+                self.assertTrue(store_knowledge.quarantine_pointer_row(
+                    other, row_id, reason="test rescan"))
+            else:
+                other.execute(
+                    "UPDATE memory SET superseded_at=?, supersede_reason=? "
+                    "WHERE id=?", ("2026-01-01T00:00:00Z", "moved", row_id))
+            other.commit()
+        finally:
+            other.close()
+
+    def _meanwhile(self, name, event):
+        """Run ``event`` just before the journal entry (behind the first
+        look at the pointer) or just before the link transaction."""
+        owner = (self.env.journal if name == "record_intent"
+                 else store_knowledge)
+        original = getattr(owner, name)
+
+        def interrupted(*args, **kwargs):
+            event()
+            return original(*args, **kwargs)
+
+        return mock.patch.object(owner, name, interrupted)
+
+    def _stopped_before_link(self, text):
+        def stop():
+            raise self._Stop
+        with self._meanwhile("link_pointer", stop), \
+                self.assertRaises(self._Stop):
+            self._save(text)
+
+    def _link_as_other(self, text, version):
+        note = prepare_document("notes", "run-notes", text)
+        store_knowledge.link_pointer(
+            self.conn, namespace="user:global", target="notes",
+            key="run-notes", version=version, full_sha256=note.digest,
+            summary="s", locator=note.locator, expected_row_id=None)
+
+    def test_same_text_is_reported_as_retired(self):
+        for crashed, window in ((False, "record_intent"),
+                                (True, "record_intent"),
+                                (True, "link_pointer")):
+            with self.subTest(crashed=crashed, window=window):
+                self._fresh()
+                if crashed:
+                    # Linked, but stopped before its records: the stake with
+                    # no expected row is still there.
+                    self._stopped_before_link(NOTE_V1)
+                    self._link_as_other(NOTE_V1, 1)
+                else:
+                    self._save(NOTE_V1)
+                with self._meanwhile(window, self._end_pointer):
+                    reply = self._save(NOTE_V1)
+                self.assertIsNone(self._live(), "withdrawn text is live")
+                self.assertFalse(reply["ok"], reply)
+                self.assertEqual(reply["pointer"]["status"], "retired")
+                self.assertEqual(reply["previous_note"], "retired")
+                self.assertIn("knowledge reconcile",
+                              reply["next_actions"][0])
+                self.assertIn(self._latest().state,
+                              ("applied", "quarantined"))
+                # Nothing relinks it later, and new text is not blocked.
+                self.assertEqual(
+                    self._save(NOTE_V1)["pointer"]["status"], "retired")
+                self.assertFalse(self._run(workflow.retry)["ok"])
+                self.assertIsNone(self._live())
+                fresh = self._save(NOTE_V2)
+                self.assertTrue(fresh["ok"], fresh)
+                self.assertEqual(fresh["version"], 2)
+
+    def test_retired_reply_names_the_withdrawn_version(self):
+        self._fresh()
+        self._save(NOTE_V1)
+        self._save(NOTE_V2)
+        with self._meanwhile("record_intent", self._end_pointer):
+            reply = self._save(NOTE_V2)
+        self.assertEqual((reply["pointer"]["status"], reply["version"]),
+                         ("retired", 2))
+        self.assertEqual(self._save(NOTE_V2)["version"], 2)
+
+    def test_retry_when_its_expected_row_is_withdrawn(self):
+        """The stake names a live row, and that row is withdrawn before or
+        during the retry: other text must not end without a next step."""
+        for during in (False, True):
+            with self.subTest(during=during):
+                self._fresh()
+                self._save(NOTE_V1)
+                row_id = self._live().row_id
+
+                def lose():
+                    raise store_knowledge.KnowledgePointerCasError("lost")
+
+                with self._meanwhile("link_pointer", lose):
+                    self.assertEqual(
+                        self._save(NOTE_V2)["pointer"]["status"], "cas_stale")
+                if during:
+                    with self._meanwhile("link_pointer", self._end_pointer):
+                        reply = self._run(workflow.retry)
+                    self.assertFalse(reply["ok"], reply)
+                    self.assertIn("retry again", reply["error"])
+                    self.assertIsNone(self._live())
+                else:
+                    self._end_pointer()
+                landed = self._run(workflow.retry)
+                self.assertTrue(landed["ok"], landed)
+                self.assertEqual(self._live().version, 2)
+                # The receipt keeps the stake that it settled.
+                receipt = self.env.delivery.receipts()[landed["op_id"]]
+                self.assertEqual(receipt["expected_row_id"], row_id)
+
+    def test_new_text_takes_the_next_version(self):
+        for window in ("record_intent", "link_pointer"):
+            for then in ("retry", "other text"):
+                with self.subTest(window=window, then=then):
+                    self._fresh()
+                    self._save(NOTE_V1)
+                    with self._meanwhile(window, self._end_pointer):
+                        reply = self._save(NOTE_V2)
+                    self.assertIsNone(self._live(), "the version restarted")
+                    self.assertEqual(reply["pointer"]["status"], "cas_stale")
+                    self.assertEqual(reply["journal_state"], "quarantined")
+                    self.assertEqual(reply.get("next_actions"),
+                                     ["run knowledge retry"])
+                    if then == "retry":
+                        text = NOTE_V2
+                        landed = self._run(workflow.retry)
+                    else:
+                        text = NOTE_V2 + "one more line\n"
+                        landed = self._save(text)
+                    self.assertTrue(landed["ok"], landed)
+                    live = self._live()
+                    self.assertEqual(
+                        (live.version, live.full_sha256),
+                        (2, prepare_document(
+                            "notes", "run-notes", text).digest))
+
+    def test_stake_on_a_withdrawn_row_is_not_reused(self):
+        self._fresh()
+        self._save(NOTE_V1)
+        self._stopped_before_link(NOTE_V2)
+        self._end_pointer()
+        reply = self._save(NOTE_V2)
+        self.assertTrue(reply["ok"], reply)
+        self.assertEqual((reply["pointer"]["status"], reply["version"]),
+                         ("created", 2))
+
+    def test_ordinary_orphan_still_links(self):
+        for window in ("record_intent", "link_pointer"):
+            with self.subTest(window=window):
+                self._fresh()
+                self._stopped_before_link(NOTE_V1)
+                self._link_as_other(NOTE_V1, 1)
+                with self._meanwhile(
+                        window, lambda: self._end_pointer(withdraw=False)):
+                    reply = self._save(NOTE_V1)
+                self.assertTrue(reply["ok"], reply)
+                self.assertEqual(reply["pointer"]["status"], "created")
+
+    def test_retry_does_not_bring_withdrawn_text_back(self):
+        for live_text, during in ((NOTE_V1, False), (NOTE_V1, True),
+                                  (NOTE_V2, True)):
+            with self.subTest(same=live_text == NOTE_V1, during=during):
+                self._fresh()
+                self._stopped_before_link(NOTE_V1)
+                self._link_as_other(live_text, 3)
+                self.assertEqual(
+                    self._save(NOTE_V1)["pointer"]["status"], "cas_stale")
+                if during:
+                    with self._meanwhile("link_pointer", self._end_pointer):
+                        reply = self._run(workflow.retry)
+                else:
+                    self._end_pointer()
+                    reply = self._run(workflow.retry)
+                self.assertIsNone(self._live(), "the retry linked")
+                self.assertFalse(reply["ok"], reply)
+                if live_text == NOTE_V1:
+                    self.assertEqual(reply["pointer"]["status"], "retired")
+                    self.assertIn("knowledge reconcile",
+                                  reply["next_actions"][0])
+                    self.assertFalse(self._run(workflow.retry)["ok"])
+                    self.assertIsNone(self._live())
+                else:
+                    self.assertIn("retry again", reply["error"])
+                    self.assertTrue(self._run(workflow.retry)["ok"])
+
+
 class RemoteModeLawTests(unittest.TestCase):
     def test_old_hub_no_enqueue_no_local_store(self):
         env = _Env()
@@ -1329,6 +1553,17 @@ class WireShapeTests(unittest.TestCase):
                          "0f1e0f1e" * 8)
 
 
+def _rival_stake(env):
+    """A local capture of other text stakes at this moment."""
+    other = prepare_document("notes", "run-notes", NOTE_V2)
+    return env.delivery.set_intent(
+        ref="knowledge:notes:run-notes", namespace="user:global", fields={
+            "target": "notes", "key": "run-notes", "digest": other.digest,
+            "locator": other.locator, "version": 4,
+            "expected_row_id": "local-row-3", "row_id": None,
+            "state": "staked", "op_id": None, "staked": True})
+
+
 class CaptureDrainTests(unittest.TestCase):
     """The capture-time best-effort flush uses the SHARED reconciliation:
     entries queued by EARLIER captures drain and reconcile too, and a
@@ -1371,6 +1606,197 @@ class CaptureDrainTests(unittest.TestCase):
             config=env.config(), journal=env.journal,
             delivery=env.delivery, http=hub)
         self.assertEqual(read["content"], NOTE_V1.rstrip("\n") + "\n")
+
+    def test_entry_ended_by_another_capture_is_not_marked(self):
+        """#632: a local capture of new text can end the entry of a remote
+        capture that still runs.  The hub has the pointer, so the reply is a
+        success, and the entry of the other text stays as it is."""
+        other = prepare_document("notes", "run-notes", NOTE_V2)
+        mine = prepare_document("notes", "run-notes", NOTE_V1)
+        who = {"target_id": "notes", "logical_key": "run-notes",
+               "namespace": "user:global"}
+
+        def end_entry(journal, record_other):
+            journal.mark(state="quarantined", **who)
+            if record_other:
+                journal.record_intent(locator=other.locator,
+                                      digest=other.digest, **who)
+                journal.mark(state="doc_verified", **who)
+                journal.mark(state="pointer_queued", **who)
+
+        for step, record_other in (("enqueue", True), ("apply", True),
+                                   ("apply", False)):
+            with self.subTest(step=step, record_other=record_other):
+                env = _Env()
+                hub = _PointerHub()
+                owner, name = ((env.delivery, "enqueue")
+                               if step == "enqueue"
+                               else (hub, "apply_knowledge_ops"))
+                original = getattr(owner, name)
+
+                def meanwhile(*args, _run=original, _env=env,
+                              _other=record_other, **kwargs):
+                    answer = _run(*args, **kwargs)
+                    end_entry(_env.journal, _other)
+                    return answer
+
+                with mock.patch.object(owner, name, meanwhile):
+                    result = workflow.capture(
+                        target_id="notes", logical_key="run-notes",
+                        text=NOTE_V1, mode="remote", config=env.config(),
+                        journal=env.journal, delivery=env.delivery, http=hub)
+                latest = env.journal.entry_for("notes", "run-notes",
+                                               namespace="user:global")
+                self.assertEqual(
+                    (latest.digest, latest.state),
+                    (other.digest, "pointer_queued") if record_other
+                    else (mine.digest, "quarantined"))
+                self.assertTrue(result["ok"], result)
+                self.assertEqual(result["pointer"]["status"], "applied")
+                self.assertEqual(result["journal_state"],
+                                 None if record_other else "quarantined")
+                # Delivered once, and the receipt is kept.
+                self.assertEqual(env.delivery.pending(), [])
+                self.assertEqual(len(hub.ops_seen), 1)
+                self.assertIn(result["pointer"]["op_id"],
+                              env.delivery.receipts())
+
+    def test_stake_of_another_capture_is_not_replaced(self):
+        """#632: a local capture of new text stakes while a remote capture
+        still runs, and has not touched the journal yet.  Its stake stays; the
+        remote reply still tells what happened to its own op."""
+        ref = "knowledge:notes:run-notes"
+        for step, hub, status in (
+                ("mark", _UnsupportedHub(), "pending"),
+                ("enqueue", _PointerHub(), "applied"),
+                ("apply", _PointerHub(), "applied"),
+                ("apply", _PointerHub(apply_ok=False), "queued"),
+                ("apply", _RejectingHub(), "rejected"),
+                ("flush", _PointerHub(), "applied"),
+                ("flush", _RejectingHub(), "rejected")):
+            with self.subTest(step=step, status=status):
+                env = _Env()
+                owner, name = {
+                    "mark": (env.journal, "mark"),
+                    "enqueue": (env.delivery, "enqueue"),
+                    "apply": (hub, "apply_knowledge_ops"),
+                    "flush": (workflow, "flush")}[step]
+                original = getattr(owner, name)
+                stakes = []
+
+                def rival_stakes(*args, _run=original, _env=env,
+                                 _stakes=stakes, **kwargs):
+                    answer = _run(*args, **kwargs)
+                    if not _stakes:
+                        _stakes.append(_rival_stake(_env))
+                    return answer
+
+                with mock.patch.object(owner, name, rival_stakes):
+                    result = workflow.capture(
+                        target_id="notes", logical_key="run-notes",
+                        text=NOTE_V1, mode="remote", config=env.config(),
+                        journal=env.journal, delivery=env.delivery, http=hub)
+                self.assertEqual(
+                    env.delivery.get_intent(ref, namespace="user:global"),
+                    stakes[0])
+                self.assertEqual(result["pointer"]["status"], status)
+                self.assertEqual(result["ok"], status == "applied", result)
+                self.assertIn("another capture", result["warning"])
+                self.assertTrue(result["next_actions"])
+
+    def test_stake_taken_during_the_hub_read_refuses(self):
+        """#632: another capture stakes before this one does.  Nothing is
+        published over it, and this capture can be repeated."""
+        env = _Env()
+        hub = _PointerHub()
+        read = hub.knowledge_pointer
+        stakes = []
+
+        def rival_stakes(*args, **kwargs):
+            stakes.append(_rival_stake(env))
+            return read(*args, **kwargs)
+
+        def save():
+            return workflow.capture(
+                target_id="notes", logical_key="run-notes", text=NOTE_V1,
+                mode="remote", config=env.config(), journal=env.journal,
+                delivery=env.delivery, http=hub)
+
+        with mock.patch.object(hub, "knowledge_pointer", rival_stakes), \
+                self.assertRaisesRegex(workflow.WorkflowError, "repeat"):
+            save()
+        self.assertEqual(
+            env.delivery.get_intent("knowledge:notes:run-notes",
+                                    namespace="user:global"), stakes[0])
+        self.assertEqual([p for p in env.vault.rglob("*") if p.is_file()],
+                         [])
+        self.assertEqual(hub.ops_seen, [])
+        self.assertTrue(save()["ok"])
+
+    def test_remote_capture_records_its_own_op(self):
+        """The record of the command's own op is replaced at each step, also
+        after the inner flush wrote it, and there is no warning."""
+        for hub, status, row_id in (
+                (_PointerHub(), "applied", "row-2"),
+                (_PointerHub(apply_ok=False), "queued", None),
+                (_RejectingHub(), "cas_stale", None)):
+            with self.subTest(status=status):
+                env = _Env()
+                result = workflow.capture(
+                    target_id="notes", logical_key="run-notes", text=NOTE_V1,
+                    mode="remote", config=env.config(), journal=env.journal,
+                    delivery=env.delivery, http=hub)
+                record = env.delivery.get_intent(
+                    "knowledge:notes:run-notes", namespace="user:global")
+                self.assertEqual(
+                    {name: record[name] for name in (
+                        "state", "row_id", "version", "op_id", "digest")},
+                    {"state": status, "row_id": row_id, "version": 1,
+                     "op_id": result["pointer"]["op_id"],
+                     "digest": result["digest"]})
+                self.assertNotIn("warning", result)
+
+    def test_rejection_of_an_entry_ended_meanwhile(self):
+        """#632: the hub rejects an op, and another worker ends its journal
+        entry before the quarantine.  The flush goes on, and reports only a
+        quarantine of this text."""
+        other = prepare_document("notes", "run-notes", NOTE_V2)
+        who = {"target_id": "notes", "logical_key": "run-notes",
+               "namespace": "user:global"}
+        for ended, latest_state in (("applied", "applied"),
+                                    ("other text", "quarantined")):
+            with self.subTest(ended=ended):
+                env = _Env()
+                queued = workflow.capture(
+                    text=NOTE_V1, mode="remote", config=env.config(),
+                    journal=env.journal, delivery=env.delivery,
+                    http=_PointerHub(apply_ok=False), **who)
+                self.assertEqual(queued["pointer"]["status"], "queued")
+                mark = env.journal.mark
+
+                def rival_ends(_mark=mark, _env=env, _ended=ended, **kwargs):
+                    if _ended == "applied":
+                        _mark(**{**kwargs, "state": "applied"})
+                    else:
+                        _mark(state="quarantined", **who)
+                        _env.journal.record_intent(
+                            locator=other.locator, digest=other.digest, **who)
+                        _mark(state="quarantined", **who)
+                    return _mark(**kwargs)
+
+                with mock.patch.object(env.journal, "mark", rival_ends):
+                    result = workflow.flush(
+                        journal=env.journal, delivery=env.delivery,
+                        http=_RejectingHub())
+                self.assertEqual(
+                    [row["op_id"] for row in result["rejected"]],
+                    [queued["pointer"]["op_id"]])
+                self.assertEqual(result["journal_quarantined"], [])
+                self.assertEqual(env.delivery.pending(), [])
+                self.assertEqual(
+                    env.journal.entry_for("notes", "run-notes",
+                                          namespace="user:global").state,
+                    latest_state)
 
     def test_capture_whole_call_denial_is_terminal(self):
         from knowledge.delivery import (
