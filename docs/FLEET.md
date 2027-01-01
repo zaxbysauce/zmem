@@ -257,7 +257,8 @@ memory of the earlier prompt is then gone for the rest of that run.
   whose access is revoked, stays in the prompt until that turn ends.
 - The hub counts rows as delivered when it selects them. A turn that is
   cancelled after that, or an answer that is lost, uses up its rows for the
-  session (6 hours). Local mode keeps no such record and repeats rows in the
+  session (6 hours). A new prompt that arrives while the hub still answers the
+  earlier one can therefore get no memory. Local mode keeps no such record and repeats rows in the
   next turn.
 - On a host that does not run `experimental.chat.messages.transform`, the first
   conversation request after the start gets no memory, and a title before it
