@@ -842,13 +842,21 @@ def capture(*, target_id: str, logical_key: str, text: str,
                                else known_version + 1)
         # The stake outlives a crash at ANY later point: durable BEFORE
         # the create, keyed by the FULL identity (namespace|ref).
-        held = delivery.set_intent(ref=ref, namespace=namespace, fields={
-            "target": target_id, "key": logical_key, "namespace": namespace,
-            "digest": document.digest, "locator": document.locator,
-            "version": version, "expected_row_id": expected_row_id,
-            "row_id": None, "state": "staked", "op_id": None,
-            "staked": True,
-        })
+        held = delivery.set_intent(
+            ref=ref, namespace=namespace, present=prior_intent, fields={
+                "target": target_id, "key": logical_key,
+                "namespace": namespace,
+                "digest": document.digest, "locator": document.locator,
+                "version": version, "expected_row_id": expected_row_id,
+                "row_id": None, "state": "staked", "op_id": None,
+                "staked": True,
+            })
+        if held is None:
+            raise WorkflowError(
+                "another command changed the delivery record of this note "
+                "meanwhile; nothing was published: if another capture of "
+                "this note is unfinished, repeat that one first, then repeat "
+                "this capture")
 
     # 4. Immutable create (readback-verified inside the target client).
     try:
@@ -986,6 +994,7 @@ def capture(*, target_id: str, logical_key: str, text: str,
                     conn, namespace, target_id, logical_key)
             if (retired is not None
                     and retired.full_sha256 == document.digest):
+                version = envelope["version"] = retired.version
                 delivery.set_intent(ref=ref, namespace=namespace, fields={
                     "target": target_id, "key": logical_key,
                     "namespace": namespace,
@@ -1543,6 +1552,11 @@ def retry(*, target_id: str, logical_key: str,
             withdrawn = _withdrawn_now()
     if withdrawn is not None and withdrawn.full_sha256 == digest:
         return _retired_refusal(withdrawn.row_id)
+    # The expected row was withdrawn, and this is other text: no row is left
+    # to advance, and the staked version is already the next one.
+    expected = (None if expected_row_id is None or (
+        withdrawn is not None and withdrawn.row_id == str(expected_row_id))
+        else str(expected_row_id))
     try:
         landed = _link_checked(
             conn, reader if target.kind == "markdown" else None,
@@ -1550,8 +1564,7 @@ def retry(*, target_id: str, logical_key: str,
             key=logical_key, version=version, full_sha256=digest,
             summary=(original.summary
                      or _default_summary_text(logical_key)),
-            expected_row_id=(str(expected_row_id)
-                             if expected_row_id else None),
+            expected_row_id=expected or None,
             withdrawn_row_id=withdrawn.row_id if withdrawn else None)
     except _TargetError as exc:
         return _refusal("retry refused: the current note could not be "

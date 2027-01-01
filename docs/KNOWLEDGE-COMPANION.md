@@ -434,8 +434,9 @@ quarantined and does not block it.
 
 The link transaction checks once more for a withdrawal that the local `capture`,
 `knowledge retry` or the restore did not see. The same text then gets the
-`retired` reply. New text gets `cas_stale`; `knowledge retry` publishes it with
-the next version number. The hub does not make this check for a remote capture.
+`retired` reply. New text gets `cas_stale`, and `knowledge retry` then publishes
+it with the next version number. The hub does not make this check for a remote
+capture.
 
 A restore writes its journal entry and its stake before the pointer. If a later
 record fails, the reply is still `applied` and has a `warning`. After a crash,
