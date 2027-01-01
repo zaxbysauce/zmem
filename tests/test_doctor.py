@@ -132,6 +132,10 @@ class DoctorCliTest(unittest.TestCase):
                         "type": "module"}) + "\n",
         )
         _write_text(
+            self.repo / "opencode-plugin" / "server.mjs",
+            "export default { server: async () => ({}) };\n",
+        )
+        _write_text(
             self.repo / "opencode-plugin" / "index.mjs",
             "export default async function zmemPlugin() { return {}; }\n",
         )
