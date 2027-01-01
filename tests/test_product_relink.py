@@ -217,8 +217,10 @@ def _store():
     return folder, ids, written
 
 
-def _expected(ids, written):
-    return [{"id": mid, "revision": 0,
+def _expected(folder, ids, written):
+    with _db(folder) as conn:  # a link to a neighbour can raise a revision
+        revision = dict(conn.execute("SELECT id, state_rev FROM memory"))
+    return [{"id": mid, "revision": revision[mid],
              "blob_sha256": hashlib.sha256(written[mid]).hexdigest()}
             for mid in sorted(ids[name] for name in LOST)]
 
@@ -234,7 +236,7 @@ def test_preview():
     assert plan["generation"] == int(
         dict(_tables(folder)["meta"])["mutation_generation"]) > 0
     assert plan["space"] == {"dimension": DIM, "marker": "fake"}
-    assert plan["eligible"] == _expected(ids, written)
+    assert plan["eligible"] == _expected(folder, ids, written)
     assert plan["excluded"] == {"text_only": 1, "dimension_mismatch": 1,
                                 "model_mismatch": 1, "invalid_blob": 1}
     if HAVE_VEC:  # the census command does not run without it
@@ -402,7 +404,7 @@ def test_reverse():
     assert _relink(folder, "--token", token, code=1)["status"] == "refused"
     assert _keys(folder) == keys
     plan = _relink(folder)
-    assert plan["eligible"] == _expected(ids, written) and plan["token"] != token
+    assert plan["eligible"] == _expected(folder, ids, written) and plan["token"] != token
 
 
 if __name__ == "__main__":
