@@ -5407,7 +5407,7 @@ def _build_parser(only: str | None = None):
     p_reembed.add_argument("--json", action="store_true",
                            help="structured census with categories, examples, generation, and legacy totals; "
                                 "snapshot unavailable returns status unavailable and exit 2 "
-                                "(requires --check)")
+                                "(requires --check or --relink)")
     p_reembed.add_argument("--relink", action="store_true",
                            help="plan, as JSON, which missing index keys the "
                                 "vectors in the store can restore without a "

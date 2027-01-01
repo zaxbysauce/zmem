@@ -209,7 +209,8 @@ writes nothing and leaves out what only `reembed` can repair:
 - The second form applies exactly that plan. It first makes and verifies a
   snapshot in the backup directory (`store-relink-*.sqlite`) and prints its
   path. Then it adds the missing keys in one transaction. Other writers wait
-  while this runs. The normal backup retention can delete the snapshot later.
+  for up to five seconds and then fail as busy, so use a quiet time for a
+  large store. The normal backup retention can delete the snapshot later.
 - A token works once and only for the unchanged store file. After any later
   write, or after a restore, make a new plan. If the answer was lost, make a
   new plan: it shows which keys are still missing.
