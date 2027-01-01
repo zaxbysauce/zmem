@@ -793,6 +793,37 @@ def _cmd_apply_ops(conn, args) -> int:
 
 
 
+def _knowledge_read_many(args, config, workflow) -> int:
+    """``knowledge read-many``: the reply is always one JSON line, written as
+    bytes so the ceiling also holds on Windows (no CRLF translation)."""
+    from storelib.response_budget import BudgetError, cli_response_bytes
+
+    cancel = workflow.CancelSignals()
+    code = 2
+    with cancel:
+        try:
+            payload = workflow.read_many(
+                specs=args.note, namespace=args.namespace, config=config,
+                max_response_bytes=args.max_response_bytes, cancel=cancel,
+                open_store=lambda sweep: _readonly_store.open_readonly(
+                    STORE_PATH, sweep=sweep),
+                fingerprint=lambda: _readonly_store.store_fingerprint(
+                    STORE_PATH))
+            code = 0 if payload["ok"] else 1
+        except BudgetError as exc:
+            payload = {"ok": False, "error": exc.code, **exc.as_dict()}
+        except workflow.WorkflowError as exc:
+            payload = {"ok": False, "error": str(exc)}
+        except (FileNotFoundError, RuntimeError, sqlite3.Error,
+                OSError) as exc:
+            payload = {"ok": False, "error": f"store unavailable: {exc}"}
+        # Inside the handlers: read_many left the signals held.
+        sys.stdout.flush()
+        sys.stdout.buffer.write(cli_response_bytes(payload))
+        sys.stdout.buffer.flush()
+    return code
+
+
 def _cmd_knowledge(args) -> int:
     """The explicit knowledge-companion surface (PR1, 2026-11-13).
 
@@ -874,10 +905,20 @@ def _cmd_knowledge(args) -> int:
             "network access — read/check/status remain available; pending "
             "queue state is preserved" % sub)
 
+    if sub == "read-many":
+        args.json = True  # every reply of a batch read is one JSON line
     try:
         config = load_knowledge_config(env=dict(os.environ))
     except KnowledgeConfigError as exc:
         return _fail(str(exc))
+
+    # Dispatched before the sidecar setup below: a batch read writes nothing.
+    if sub == "read-many":
+        if mode == "remote":
+            return _fail(
+                "knowledge read-many reads the local store only; in remote "
+                "profile use 'knowledge read' for each note")
+        return _knowledge_read_many(args, config, _workflow)
 
     # default_journal pre-creates the sidecar dir (journal lock order)
     journal = _workflow.default_journal()
@@ -6036,6 +6077,22 @@ def _build_parser(only: str | None = None):
                              "pointer state lives on the hub)")
     k_read.add_argument("--namespace", default="user:global")
     k_read.add_argument("--json", action="store_true")
+    k_many = knowledge_sub.add_parser(
+        "read-many",
+        help="read an ordered list of current notes over one store handle "
+             "(local profile; always JSON)")
+    k_many.add_argument(
+        "--note", action="append", default=[],
+        metavar="TARGET:KEY|TARGET:LOCATOR",
+        help="repeat once per note, 1 to 32; a locator also requires that "
+             "version to be the current one")
+    k_many.add_argument("--max-response-bytes", type=nonnegative_int,
+                        default=1024 * 1024,
+                        help="ceiling for the complete JSON reply in UTF-8 "
+                             "bytes (default: 1048576)")
+    k_many.add_argument("--namespace", default="user:global")
+    k_many.add_argument("--json", action="store_true",
+                        help="accepted for symmetry; the reply is always JSON")
     k_check = knowledge_sub.add_parser(
         "check", help="verify a recorded version's readback digest")
     k_check.add_argument("--target", required=True)

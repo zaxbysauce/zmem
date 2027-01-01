@@ -121,6 +121,11 @@ class TargetError(RuntimeError):
     never note content and never a token."""
 
 
+class MissingVersionError(TargetError):
+    """The addressed version is not there (as opposed to unsafe or
+    unreadable)."""
+
+
 class ConflictError(TargetError):
     """The immutable version exists with DIFFERENT content.  The companion
     never overwrites: the caller must choose a new logical key or version."""
@@ -387,7 +392,8 @@ def _assert_no_reparse_chain(final: Path, root: Path,
                           and (missing == "any"
                                or (missing == "file" and at_final)))
         if verdict is True or (absent and not allowed_absent):
-            raise TargetError(
+            error = TargetError if verdict is True else MissingVersionError
+            raise error(
                 "markdown target: refusing unsafe (reparse/absent) path "
                 "component at %r" % str(current))
         if current == root:
@@ -602,7 +608,7 @@ class MarkdownStore:
         final = self._resolve(locator)
         _assert_no_reparse_chain(final, self._root)
         if not final.exists():
-            raise TargetError(
+            raise MissingVersionError(
                 "markdown target %r: no version at %r" %
                 (self._target.id, locator))
         if _is_reparse_point(final) or not final.is_file():
@@ -611,6 +617,10 @@ class MarkdownStore:
                 (self._target.id, locator))
         try:
             return _read_bounded(final, MAX_CONTENT_BYTES, "note file")
+        except FileNotFoundError as exc:  # removed since the check above
+            raise MissingVersionError(
+                "markdown target %r: read failed at %r (%s)" %
+                (self._target.id, locator, exc.__class__.__name__)) from exc
         except OSError as exc:
             # FB-021: an unreadable note (permissions, sharing violation,
             # ...) is a TYPED, content-free TargetError — the raw OSError
@@ -862,7 +872,7 @@ class KBClient:
         parse_locator(locator)
         content = self._get_content(locator)
         if content is None:
-            raise TargetError(
+            raise MissingVersionError(
                 "kb target %r: no version at %r" %
                 (self._target.id, locator))
         return content
