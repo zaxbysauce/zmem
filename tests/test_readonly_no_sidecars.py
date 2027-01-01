@@ -435,6 +435,9 @@ class ReadonlyNoSidecarsTest(unittest.TestCase):
         store = _build_store(
             self.scratch / name, "delete" if suffix == "-journal" else "wal")
         residue = Path(str(store) + suffix)
+        # Cleanups run last in, first out: close the writer, then delete.
+        # On Windows tearDown cannot delete a store that is still open.
+        self.addCleanup(shutil.rmtree, self.scratch, ignore_errors=True)
         writer = sqlite3.connect(str(store), timeout=5.0)
         self.addCleanup(writer.close)
         if suffix == "-wal":
