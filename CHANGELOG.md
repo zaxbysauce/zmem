@@ -9,6 +9,15 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Features
 
+- `knowledge capture` and `knowledge retry` report a conflict when a local
+  Markdown note was edited outside zmem. They keep the edited file and do not
+  move the pointer. A repeat without a change writes nothing. The new command
+  `knowledge reconcile` shows if a note is current, edited, absent,
+  interrupted, retired or restored. In the local profile, a repeated capture no
+  longer brings back a pointer that a secret rescan withdrew:
+  `knowledge reconcile --confirm TOKEN` does
+  ([#632](https://github.com/zaxbysauce/zmem/issues/632)).
+
 - The hub can answer `get_memory` from one warm local reader. Set
   `ZMEM_MCP_RESIDENT_READER=1` to use it. In a Linux test, a repeated read took
   about 14 ms, and about 800 ms without it. The first read starts the reader and
@@ -76,6 +85,15 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
     keeps its `partial` mark.
   - On Windows, a command no longer fails at once when another command is just
     removing the `-wal` file of the store. It tries again for a moment.
+
+- **OpenCode loads the ZMem plugin, and memory stays for a whole user turn**
+  ([#618](https://github.com/zaxbysauce/zmem/issues/618)). Run `npm ci` in the
+  folder `opencode-plugin`, and add that folder to `plugin` in the OpenCode
+  configuration. Before, OpenCode refused the module. With a hub, the first
+  conversation step of a turn selects memory, and the later steps get the same
+  text. Title and compaction requests no longer use it up. `store.py doctor`
+  and the OpenCode log show the plugin version and the transport. The limits are
+  in `docs/FLEET.md`, "OpenCode memory in a user turn".
 
 - Queued and local writes get stuck less often
   ([#768](https://github.com/zaxbysauce/zmem/issues/768)):

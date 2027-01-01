@@ -132,6 +132,10 @@ class DoctorCliTest(unittest.TestCase):
                         "type": "module"}) + "\n",
         )
         _write_text(
+            self.repo / "opencode-plugin" / "server.mjs",
+            "export default { server: async () => ({}) };\n",
+        )
+        _write_text(
             self.repo / "opencode-plugin" / "index.mjs",
             "export default async function zmemPlugin() { return {}; }\n",
         )
@@ -1421,6 +1425,17 @@ class DoctorCliTest(unittest.TestCase):
         statuses = {c["id"]: c["status"] for c in report["checks"]}
         self.assertEqual(statuses["host-surfaces"], "pass")
         self.assertFalse(report["ok"])
+
+    def test_opencode_missing_entry_fails(self):
+        """Only server.mjs, the entry that OpenCode loads, is missing."""
+        (self.repo / "opencode-plugin" / "server.mjs").unlink()
+        sys.path.insert(0, str(REPO_ROOT / "skills" / "memory" / "scripts"))
+        import doctor  # noqa: E402
+
+        check = doctor._check_opencode_adapter(self.repo)
+        self.assertEqual(check["status"], "fail", check)
+        self.assertIn("opencode-plugin/server.mjs", check["summary"])
+        self.assertNotIn("index.mjs", check["summary"])
 
     def test_opencode_binary_absent_is_not_applicable(self):
         """Complete package + no resolvable opencode executable ->

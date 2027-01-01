@@ -73,6 +73,7 @@ __all__ = [
     "KnowledgePayloadError",
     "KnowledgePointerConflict",
     "KnowledgePointerCasError",
+    "KnowledgePointerWithdrawnError",
     "KnowledgePointerPreparationRequired",
     "KnowledgePointerRefusal",
     "POINTER_TYPE",
@@ -89,6 +90,7 @@ __all__ = [
     "demote_imported_payload",
     "get_pointer",
     "get_pointer_rows",
+    "last_withdrawn_pointer",
     "link_pointer",
     "quarantine_pointer_row",
 ]
@@ -142,6 +144,10 @@ class KnowledgePointerConflict(KnowledgeError):
 class KnowledgePointerCasError(KnowledgeError):
     """A stale/lost compare-and-swap: the caller's expected_row_id is not
     the live verified row (or an initial create found one)."""
+
+
+class KnowledgePointerWithdrawnError(KnowledgePointerCasError):
+    """A secret rescan withdrew the pointer, and the caller did not know."""
 
 
 class KnowledgePointerPreparationRequired(KnowledgeError):
@@ -568,19 +574,39 @@ def get_pointer_rows(
     return out
 
 
-def is_pointer_retired(
+def last_withdrawn_pointer(
     conn: sqlite3.Connection, namespace: str, target: str, key: str,
-) -> bool:
-    """True when this ref has only tombstoned rows: a pointer existed and
-    was withdrawn, which is different from never having been linked."""
+) -> KnowledgePointer | None:
+    """The newest tombstoned pointer this handler had verified, if a secret
+    rescan withdrew it; otherwise None.  The caller checks that no verified
+    row is live.
+
+    A tombstone of an advance or a relink is not a withdrawal: a namespace
+    move leaves them behind, and a capture may link the same text again.
+
+    Its summary is always the fixed default: a secret rescan withdraws a
+    pointer because of its payload, so the old summary is not trusted."""
     source_ref = make_source_ref(target, key)
-    if _live_rows_for_ref(conn, namespace, source_ref):
-        return False
-    return conn.execute(
-        "SELECT 1 FROM memory WHERE namespace=? AND source_ref=? "
-        "AND superseded_at IS NOT NULL LIMIT 1",
-        (namespace, source_ref),
-    ).fetchone() is not None
+    for row in conn.execute(
+            "SELECT id, content, supersede_reason FROM memory "
+            "WHERE namespace=? AND source_ref=? AND superseded_at IS NOT NULL "
+            "ORDER BY superseded_at DESC, rowid DESC",
+            (namespace, source_ref)):
+        try:
+            payload = json.loads(row["content"])
+            payload["summary"] = f"knowledge note {key}"
+            fields = parse_payload(json.dumps(payload))
+        except (TypeError, ValueError):
+            continue
+        if (fields is not None and fields["verified"]
+                and fields["logical_id"] == source_ref):
+            if not (row["supersede_reason"] or "").startswith(
+                    _SUPERSEDE_REASON_QUARANTINE):
+                return None
+            return KnowledgePointer(
+                row_id=row["id"], namespace=namespace, target=target,
+                key=key, fields=fields)
+    return None
 
 
 # --- the conditional link operation ----------------------------------------
@@ -788,6 +814,7 @@ def link_pointer(
     locator: str | None = None,
     date: str | None = None,
     expected_row_id: str | None,
+    withdrawn_row_id: object = ...,
     now: str | None = None,
     _prepared_embedding=None,
 ) -> dict:
@@ -803,6 +830,13 @@ def link_pointer(
     - a row id — CAS advance. The live verified pointer for the ref must be
       EXACTLY that row; anything else (a newer row, no live row) is a stale
       advance and raises KnowledgePointerCasError with nothing written.
+
+    ``withdrawn_row_id`` — the row that the caller got from
+    ``last_withdrawn_pointer`` (None: there was none).  When no verified row
+    is live and the newest withdrawal is another one, the link is refused
+    with KnowledgePointerWithdrawnError: otherwise a capture that read the
+    pointer before a secret rescan would bring the withdrawn text back.
+    Omitted: no such check (hub ops).
 
     Version law (the immutable-version CAS token): the same version with
     the same digest is an idempotent NOOP (no writes, status "noop"); the
@@ -887,6 +921,16 @@ def link_pointer(
             )
 
         current: tuple[sqlite3.Row, dict] | None = verified[0] if verified else None
+
+        if current is None and withdrawn_row_id is not ...:
+            last = last_withdrawn_pointer(conn, namespace, target, key)
+            if (last.row_id if last is not None else None) \
+                    != withdrawn_row_id:
+                raise KnowledgePointerWithdrawnError(
+                    f"the pointer for {source_ref!r} in namespace "
+                    f"{namespace!r} was withdrawn meanwhile; nothing was "
+                    "linked"
+                )
 
         if expected_row_id is None:
             if current is not None:
