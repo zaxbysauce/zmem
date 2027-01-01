@@ -5,7 +5,8 @@ real: the hub's tool functions, its token verifier, the engine, the store, and
 the client's ``McpHttp`` and ``mcp_client._call``.
 
 ``fake_hub`` serves the real hub tools in process. ``fake_client`` answers
-every client call with a caller-supplied coroutine.
+every client call with a caller-supplied coroutine, whose optional ``offered``
+attribute returns the arguments of each tool.
 """
 
 from __future__ import annotations
@@ -88,12 +89,14 @@ def _session_class(handler):
             return None
 
         async def list_tools(self, cursor=None):
-            fields = ("limit", "global_limit", "budget_tokens", "reserve")
+            offered = getattr(handler, "offered", lambda: {
+                "prefetch": ("limit", "global_limit", "budget_tokens",
+                             "reserve"),
+                "prefetch_ack": ()})
             return SimpleNamespace(nextCursor=None, tools=[
-                SimpleNamespace(name="prefetch", inputSchema={
-                    "properties": {field: {} for field in fields}}),
-                SimpleNamespace(name="prefetch_ack", inputSchema={}),
-            ])
+                SimpleNamespace(name=name, inputSchema={
+                    "properties": {field: {} for field in fields}})
+                for name, fields in offered().items()])
 
         async def call_tool(self, tool, arguments):
             payload = await handler(self._token, tool, arguments)
@@ -198,6 +201,11 @@ def fake_hub(data_dir, token):
         accepted = inspect.signature(function).parameters
         return await function(**{key: value for key, value in arguments.items()
                                  if key in accepted})
+
+    # The schemas of the real tools, as FastMCP derives them.
+    handler.offered = lambda: {
+        name: inspect.signature(function).parameters
+        for name, function in state["server"].tools.items()}
 
     os.environ.clear()
     os.environ.update(strip_zmem_env(saved_env))

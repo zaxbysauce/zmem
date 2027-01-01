@@ -53,8 +53,8 @@ MCP_PREFETCH_GLOBAL_LIMIT = 3
 MCP_PREFETCH_BUDGET_TOKENS = 1500
 # The hub's recall tool silently caps ``limit`` here (50 less its link rows).
 MCP_RECALL_MAX_LIMIT = 48
-# It takes no ``global_limit``: a project search always matches up to this many
-# user:global rows, and a change query adds earlier versions of them.
+# An older hub takes no ``global_limit``: its project search always matches up to
+# this many user:global rows, and a change query adds earlier versions of them.
 MCP_RECALL_GLOBAL_LIMIT = 3
 GLOBAL_NAMESPACE = "user:global"
 # Recall failures where the hub certainly did not search.
@@ -199,7 +199,8 @@ def _recall_remote(*, query: str, namespace: str, limit: int,
                    global_limit: "int | None", budget_tokens: int) -> dict:
     """Answer an explicit OpenCode recall with the hub's ``recall`` tool.
 
-    ``global_limit`` None means that the caller set no bound.
+    ``global_limit`` None means that the caller set no bound. A hub that lists
+    the argument applies it. For an older hub the bridge cuts the answer.
 
     A search that did not run answers a named ``reason`` plus a ``message``,
     so it cannot be read as "nothing found". There is no fallback to
@@ -234,11 +235,21 @@ def _recall_remote(*, query: str, namespace: str, limit: int,
     client = transport.McpHttp(
         url=url, executor=transport.DeadlineExecutor(), token=None,
         call_fn=call, deadline_s=transport.resolve_deadline_s())
-    # A search of all namespaces has one ranked list. Ask for the most rows, so
-    # that the global rows which are removed below do not hide project rows.
-    all_capped = namespace == "*" and global_limit is not None
-    payload = client.recall(query, namespace=namespace, limit=(
-        MCP_RECALL_MAX_LIMIT if all_capped else limit))
+    cap = global_limit if namespace != GLOBAL_NAMESPACE else None
+    payload = client.recall(query, namespace=namespace, limit=limit,
+                            global_limit=cap)
+    older_hub = cap is not None and bool(failures) and getattr(
+        failures[-1], "prefetch_bounds_unsupported", False)
+    all_capped = older_hub and namespace == "*"
+    if older_hub:
+        # The client stopped at the tool schema, before a search. This hub has
+        # one ranked list for all namespaces. Ask for the most rows, so that
+        # the global rows which are removed below do not hide project rows.
+        failures.clear()
+        payload = client.recall(query, namespace=namespace, limit=(
+            MCP_RECALL_MAX_LIMIT if all_capped else limit))
+    else:
+        cap = None  # the hub took the bound, or there is none
     rows = payload.get("results")
     if payload.get("ok") is False or not isinstance(rows, list):
         reason = (transport._knowledge_refusal_code(failures[-1])
@@ -268,10 +279,11 @@ def _recall_remote(*, query: str, namespace: str, limit: int,
     # are removed here.
     injection_risk = payload.get("injection_risk") or 0
     received = len(rows)
-    rows, removed = _cap_global_rows(rows, namespace, global_limit)
+    rows, removed = _cap_global_rows(rows, cap)
     short = card_cut = False
+    unnamed = 0
     if all_capped:
-        rows, short, card_cut = _cut_ranked_rows(rows, limit)
+        rows, short, card_cut, unnamed = _cut_ranked_rows(rows, limit)
     if len(rows) != received:  # do not count a row that is not returned
         injection_risk = sum(1 for row in rows if isinstance(row, dict)
                              and row.get("prompt_injection_risk"))
@@ -314,14 +326,18 @@ def _recall_remote(*, query: str, namespace: str, limit: int,
     if missing:
         notes.append(
             "Project rows that also match can be missing from this answer.")
+    if unnamed:
+        notes.append("%d withheld earlier version%s left out, because the hub "
+                     "does not name the newer row." % (
+                         unnamed, " was" if unnamed == 1 else "s were"))
     if notes:
         out["message"] = " ".join(notes)
     if skipped:
         out["skipped_rows"] = skipped
     if limit > MCP_RECALL_MAX_LIMIT:
         out["limit_applied"] = MCP_RECALL_MAX_LIMIT
-    if (global_limit is not None and global_limit > MCP_RECALL_GLOBAL_LIMIT
-            and namespace not in (GLOBAL_NAMESPACE, "*")
+    if (cap is not None and cap > MCP_RECALL_GLOBAL_LIMIT
+            and not all_capped
             and sum(row["namespace"] == GLOBAL_NAMESPACE for row in usable)
             <= MCP_RECALL_GLOBAL_LIMIT):
         out["global_limit_applied"] = MCP_RECALL_GLOBAL_LIMIT
@@ -334,15 +350,14 @@ def _recall_remote(*, query: str, namespace: str, limit: int,
     return out
 
 
-def _cap_global_rows(rows: list, namespace: str,
+def _cap_global_rows(rows: list,
                      global_limit: "int | None") -> "tuple[list, list]":
-    """Enforce ``global_limit`` on a hub answer; the hub cannot be told it.
+    """Enforce ``global_limit`` on the answer of a hub that cannot be told it.
 
-    Returns (kept, removed). In ``user:global`` itself the rows are the main
-    result, which ``limit`` bounds. A kept row loses a reference to a removed
-    row; a contested row keeps its marker without the id.
+    Returns (kept, removed). A kept row loses a reference to a removed row; a
+    contested row keeps its marker without the id.
     """
-    if namespace == GLOBAL_NAMESPACE or global_limit is None:
+    if global_limit is None:
         return rows, []
     kept: list = []
     removed: list = []
@@ -363,21 +378,23 @@ def _cap_global_rows(rows: list, namespace: str,
     return kept, removed
 
 
-def _cut_ranked_rows(rows: list, limit: int) -> "tuple[list, bool, bool]":
-    """Cut the ranked rows of a hub answer to ``limit``.
+def _cut_ranked_rows(rows: list,
+                     limit: int) -> "tuple[list, bool, bool, int]":
+    """Cut the ranked rows of an older hub's answer to ``limit``.
 
     Returns (kept, True when there are fewer than ``limit`` ranked rows, True
-    when an entity card was cut). As on the hub, the rows that it adds after
-    them do not count: linked rows and earlier versions, which go when their
-    head is cut or removed, and belief heads, which stand for source rows that
-    the hub left out. A withheld earlier version does not name its head: it
+    when an entity card was cut, the number of withheld earlier versions that
+    were cut because no row names them). As on the hub, the rows that it adds
+    after them do not count: linked rows and earlier versions, which go when
+    their head is cut or removed, and belief heads, which stand for source rows
+    that the hub left out. A withheld earlier version does not name its head: it
     follows the newer row that names it in ``update_of``. Without such a row it
     stays only when nothing was cut, so that it cannot look like an earlier
     version of another row.
     """
     kept: list = []
     cut: list = []
-    ranked = 0
+    ranked = unnamed = 0
     card_cut = False
     newer: dict = {}
     for row in rows:
@@ -393,6 +410,8 @@ def _cut_ranked_rows(rows: list, limit: int) -> "tuple[list, bool, bool]":
         elif "unfold_hop" in fields:
             follows = newer.get(str(fields.get("id")))
             keep = follows not in cut if follows else not cut
+            if not follows and not keep:
+                unnamed += 1
         elif fields.get("type") == "belief_head":
             keep = True
         else:
@@ -404,7 +423,7 @@ def _cut_ranked_rows(rows: list, limit: int) -> "tuple[list, bool, bool]":
             kept.append(row)
         else:
             cut.append(fields.get("id"))
-    return kept, ranked < limit, card_cut
+    return kept, ranked < limit, card_cut, unnamed
 
 
 def _recall_failure(reason: str, budget_tokens: int) -> dict:

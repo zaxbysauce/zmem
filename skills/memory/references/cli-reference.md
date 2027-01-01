@@ -22,7 +22,9 @@ recall may still record that a memory was surfaced (`surfaced_count` and
 
 `--explain` and `--target` belong to `store.py recall`; `--as-of`,
 `--min-confidence`, `--include-global`, and `--global-limit` are also recall
-options. The contract test validates these examples against the `recall`
+options. `--unscoped-global-limit` is for the hub: it bounds the `user:global`
+rows inside `--limit` in a search of all namespaces, and other searches refuse
+it. The contract test validates these examples against the `recall`
 subparser and its inherited common options.
 
 With local `recall --json --diagnostics`, `diagnostics.lanes` describes
