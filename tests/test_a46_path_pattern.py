@@ -805,7 +805,8 @@ def test_promote_dry_run():
     """The dry run counts what the real run does."""
     for here, there, added in (([None], [FOLDER], 1), ([FOLDER], [FOLDER], 0),
                                ([None], [None], 0), ([FOLDER], [None], 1),
-                               ([], [FOLDER, "db/**"], 2), ([], [None, FOLDER], 2)):
+                               ([], [FOLDER, "db/**"], 2), ([], [None, FOLDER], 2),
+                               ([], [FOLDER, FOLDER], 1)):
         source, target = Box(), Box()
         for pattern in there:
             source.add(RULE, pattern)
