@@ -513,9 +513,12 @@ def _check_cancel(hub):
         with ThreadPoolExecutor(1) as executor, \
                 mock.patch.object(hub.module, "_store_executor", executor):
             executor.submit(gate.wait, WAIT_S)
-            queued = call("queued")
-            await until(lambda: permits._value == idle - 1)
-            await cancel(queued)
+            # Not before the submit: wait_for of Python 3.11 drops a cancel that
+            # comes just after the call got its permit.
+            with mock.patch.object(executor, "submit", wraps=executor.submit) as submit:
+                queued = call("queued")
+                await until(lambda: submit.called)
+                await cancel(queued)
             gate.set()
             await until(lambda: permits._value == idle)
         assert not (folder / "asked-queued").exists()
