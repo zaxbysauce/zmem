@@ -548,13 +548,15 @@ class KnowledgeJournal:
             return entry
 
     def mark(self, *, target_id: str, logical_key: str,
-             state: str, namespace: str = "") -> JournalEntry:
+             state: str, namespace: str = "",
+             digest: str | None = None) -> JournalEntry:
         """Advance the identity's LATEST ACTIVE entry along the validated
         transitions.
 
         The latest entry must be non-terminal: after ``applied`` or
         ``quarantined`` there is nothing active to advance — record a new
         intent first.  Marking the current state is an idempotent no-op.
+        ``digest``: refuse when the latest entry is for another text.
         """
         if state not in STATES:
             raise JournalError("unknown state %r (known: %s)" %
@@ -567,6 +569,10 @@ class KnowledgeJournal:
                 raise JournalError(
                     "no journal entry for target %r key %r; record_intent "
                     "must come first" % (target_id, logical_key))
+            if digest not in (None, latest.digest):
+                raise JournalError(
+                    "the latest entry for %r is for another text"
+                    % latest.ref)
             if latest.state in TERMINAL_STATES:
                 raise JournalError(
                     "identity %r has no ACTIVE entry (latest state %r at "

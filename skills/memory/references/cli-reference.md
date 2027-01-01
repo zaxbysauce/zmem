@@ -374,7 +374,7 @@ other status has a `reason`. `locator` is on `ok` and `digest-mismatch` entries:
 | `ok` | - | Verified body of the current pointer |
 | `stale` | `digest-mismatch` | The file differs from the pointer (`locator` and both digests are given) |
 | `stale` | `pointer-advanced` | The given locator is no longer the current version |
-| `retired` | `pointer-retired` | The pointer was withdrawn |
+| `retired` | `pointer-retired` | `rescan-secrets` withdrew the pointer |
 | `missing` | `no-pointer`, `no-version` | No live pointer, or no file at the pointed version |
 | `unavailable` | `pointer-refused`, `target-error`, `not-utf8`, `read-error`, `store-unavailable`, `store-changed` | This note could not be read or confirmed |
 | `unprocessed` | `byte-ceiling`, `cancelled` | Not delivered; request it again. A `byte-ceiling` note can need a larger `--max-response-bytes` |

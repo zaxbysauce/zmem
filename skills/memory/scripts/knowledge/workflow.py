@@ -359,7 +359,7 @@ def _journal_record(journal: KnowledgeJournal | None, *, target_id: str,
 
 def _journal_mark(journal: KnowledgeJournal | None, *, target_id: str,
                   logical_key: str, state: str,
-                  namespace: str = "") -> None:
+                  namespace: str = "", digest: str | None = None) -> None:
     """Advance the journal; only a CHECKED reconciliation may absorb a
     refusal: the recorded state is identical, or it is strictly further
     along THIS attempt's monotone chain (a retry re-marking doc_verified
@@ -372,14 +372,15 @@ def _journal_mark(journal: KnowledgeJournal | None, *, target_id: str,
         return
     try:
         journal.mark(target_id=target_id, logical_key=logical_key,
-                     state=state, namespace=namespace)
+                     state=state, namespace=namespace, digest=digest)
     except JournalError as exc:
         entry = journal.entry_for(target_id, logical_key, namespace)
-        if entry is not None and (entry.state == state
-                                  or (state in _STATE_RANK
-                                      and entry.state in _STATE_RANK
-                                      and _STATE_RANK[entry.state]
-                                      > _STATE_RANK[state])):
+        if (entry is not None and digest in (None, entry.digest)
+                and (entry.state == state
+                     or (state in _STATE_RANK
+                         and entry.state in _STATE_RANK
+                         and _STATE_RANK[entry.state]
+                         > _STATE_RANK[state]))):
             return  # identical or already-further-along the same attempt
         raise WorkflowError(
             "journal refused the %r transition for knowledge:%s:%s "
@@ -411,7 +412,7 @@ def _journal_quarantine(journal: KnowledgeJournal | None, *, target_id: str,
     if entry.digest != digest or entry.state in TERMINAL_STATES:
         return entry.state
     _journal_mark(journal, target_id=target_id, logical_key=logical_key,
-                  state="quarantined", namespace=namespace)
+                  state="quarantined", namespace=namespace, digest=digest)
     return "quarantined"
 
 
@@ -681,6 +682,12 @@ def capture(*, target_id: str, logical_key: str, text: str,
                 # New text: a publication, not a reversal.  A version number
                 # stays bound to one digest.
                 first_version = withdrawn.version + 1
+                # An unfinished entry of the withdrawn text must not block
+                # the key: its pointer is dead.  If a restore of it runs at
+                # this moment, the pointer CAS still lets only one win.
+                _journal_quarantine(
+                    journal, target_id=target_id, logical_key=logical_key,
+                    namespace=namespace, digest=withdrawn.full_sha256)
                 withdrawn = None
         elif live is not None and watched:
             try:
@@ -848,7 +855,7 @@ def capture(*, target_id: str, logical_key: str, text: str,
         raise WorkflowError(str(exc)) from exc
     _journal_mark(tracked_journal, target_id=target_id,
                   logical_key=logical_key, state="doc_verified",
-                  namespace=namespace)
+                  namespace=namespace, digest=document.digest)
 
     envelope = _capture_envelope(
         version, existed=bool(create_result.existed_match), published=True)
@@ -873,7 +880,7 @@ def capture(*, target_id: str, logical_key: str, text: str,
             return envelope
         _journal_mark(tracked_journal, target_id=target_id,
                       logical_key=logical_key, state="pointer_queued",
-                      namespace=namespace)
+                      namespace=namespace, digest=document.digest)
         try:
             result = _link_checked(
                 conn,
@@ -927,7 +934,7 @@ def capture(*, target_id: str, logical_key: str, text: str,
                              locator=document.locator):
                 _journal_mark(tracked_journal, target_id=target_id,
                               logical_key=logical_key, state="applied",
-                              namespace=namespace)
+                              namespace=namespace, digest=document.digest)
                 delivery.set_intent(ref=ref, namespace=namespace, fields={
                     "target": target_id, "key": logical_key,
                     "namespace": namespace,
@@ -1004,7 +1011,7 @@ def capture(*, target_id: str, logical_key: str, text: str,
                 "(the attempt has been quarantined)" % str(exc)) from exc
         _journal_mark(tracked_journal, target_id=target_id,
                       logical_key=logical_key, state="applied",
-                      namespace=namespace)
+                      namespace=namespace, digest=document.digest)
         delivery.set_intent(ref=ref, namespace=namespace, fields={
             "target": target_id, "key": logical_key, "namespace": namespace,
             "digest": document.digest, "locator": document.locator,
@@ -2037,7 +2044,8 @@ def reconcile(*, conn, target_id: str, logical_key: str,
     journal_state, extra = "applied", {}
     try:
         _journal_mark(journal, target_id=target_id, logical_key=logical_key,
-                      state="applied", namespace=namespace)
+                      state="applied", namespace=namespace,
+                      digest=shown.full_sha256)
         _record_intent("applied", landed["row_id"])
     except (RuntimeError, OSError) as exc:  # LockError has no closer base
         journal_state = None
@@ -2183,8 +2191,8 @@ def _batch_pointer(conn, namespace: str, target_id: str, key: str,
     try:
         pointer = store_knowledge.get_pointer(conn, namespace, target_id, key)
         if pointer is None:
-            if store_knowledge.is_pointer_retired(
-                    conn, namespace, target_id, key):
+            if store_knowledge.last_withdrawn_pointer(
+                    conn, namespace, target_id, key) is not None:
                 return ("retired", "pointer-retired")
             return ("missing", "no-pointer")
     except store_knowledge.KnowledgeError:

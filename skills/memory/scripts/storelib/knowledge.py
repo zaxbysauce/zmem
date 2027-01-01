@@ -569,21 +569,6 @@ def get_pointer_rows(
     return out
 
 
-def is_pointer_retired(
-    conn: sqlite3.Connection, namespace: str, target: str, key: str,
-) -> bool:
-    """True when this ref has only tombstoned rows: a pointer existed and
-    was withdrawn, which is different from never having been linked."""
-    source_ref = make_source_ref(target, key)
-    if _live_rows_for_ref(conn, namespace, source_ref):
-        return False
-    return conn.execute(
-        "SELECT 1 FROM memory WHERE namespace=? AND source_ref=? "
-        "AND superseded_at IS NOT NULL LIMIT 1",
-        (namespace, source_ref),
-    ).fetchone() is not None
-
-
 def last_withdrawn_pointer(
     conn: sqlite3.Connection, namespace: str, target: str, key: str,
 ) -> KnowledgePointer | None:

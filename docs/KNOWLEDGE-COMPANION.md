@@ -424,7 +424,8 @@ gives a preview; a wrong, stale or used token gives `stale_confirmation` and
 changes nothing. The restored pointer has the version it had before and the
 default summary, because a rescan retires a pointer for its summary. The note
 file is not touched. New text for a retired key is published with the next
-version number.
+version number; an unfinished journal entry of the retired text is then
+quarantined and does not block it.
 
 A restore writes its journal entry and its stake before the pointer. If a later
 record fails, the reply is still `applied` and has a `warning`. After a crash,
@@ -719,9 +720,10 @@ Statuses, reason codes, the byte ceiling and exit codes are in
 
 Stated from the code — no stronger claim is made:
 
-- **Local capture serializes on the CLI writer lease** (the same single
-  -writer discipline as every other write), so concurrent `knowledge
-  capture` processes on one box queue behind each other.
+- **The CLI writer lease does not serialize local captures.** It only keeps
+  store maintenance, such as a restore, away from a running writer.
+  Concurrent `knowledge capture` processes on one box are ordered by the
+  journal intent and the pointer CAS below.
 - **Same identity, different digests, simultaneously:** the journal allows
   one ACTIVE intent per identity — a concurrent different-digest capture
   while one is in flight fails honestly BEFORE the create; the same digest
@@ -846,8 +848,10 @@ explicit operator action only:
 No automatic remediation, remap, or tombstone of stranded pointers
 ships: a completed namespace move never silently rewrites them.
 
-The ruling stays in force for orphaned pointers: a capture of the same content
-links them again. Only a pointer that a secret rescan withdrew (#632, local
+The ruling stays in force for orphaned pointers. In the local profile, a capture
+of the same content links them again. In the remote profile, it can still get
+`cas_stale`, when the delivery sidecar of that host names the dead row as the
+predecessor. Only a pointer that a secret rescan withdrew (#632, local
 profile) needs the token of `knowledge reconcile`
 ([Notes that change outside zmem](#notes-that-change-outside-zmem)).
 
