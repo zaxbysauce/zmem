@@ -2937,7 +2937,8 @@ What one purge does:
     residue. `quoted`: the same, but it printed a "still quotes" WARNING.
     Residue removes the word. A file that fails its integrity check gets none.
     For the live store, residue in the ledgers removes it too, and so does a
-    search or a word list that failed.
+    search or a word list that failed. If the store takes no write for that,
+    the backups are not scrubbed (exit 5 or 6): the next run needs their text.
   - A backup with residue or a warning that never listed the id gets an entry
     (with `quoted` for a warning). A clean backup without the row is not
     changed.
@@ -2948,7 +2949,11 @@ What one purge does:
 
   A retry that has no text trusts `verified` or `quoted` (and repeats the
   shared-word WARNING). It does not cover a text that came back after that
-  search. While the live entry says `partial`, no backup record is trusted. A
+  search. A scrub normally gives the entry in a backup a later time than the
+  live entry has. A record that is not later can be a copy from the store, so the backup
+  gets a "not searched" WARNING for that id (exit 0): it can hold a text that
+  came back. Check that backup, or delete it.
+  While the live entry says `partial`, no backup record is trusted. A
   backup without the row is then, as one that lists the id without a word,
   compacted and reported NOT verified (exit **6**). If the live entry has a
   word, delete every backup that is named, run the command again (that removes
