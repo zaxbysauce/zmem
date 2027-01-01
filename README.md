@@ -1768,7 +1768,8 @@ dead process no longer blocks every command for the 300 s stale window.
 a fresh snapshot) to `ZMEM_BACKUP_DIR` (default `<store dir>/backups`,
 off-volume recommended); `store.py restore` is the inverse ladder. To
 recover from a bad migration, stop zmem sessions, restore the newest good
-snapshot, and re-run; `import-store.py` additionally builds a sanitized
+snapshot, and re-run (an older client refuses a newer store as the destination,
+so first move the store away, see [CUTOVER.md](CUTOVER.md)); `import-store.py` additionally builds a sanitized
 copy with the destination replaced only after the store copy succeeds —
 a failure in the copy or its gates never touches the prior store, though a
 failure in the LATER `core.md` swap can leave the new store installed

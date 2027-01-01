@@ -311,8 +311,17 @@ clients on shared-store machines before the first v20 client opens the
 store. Schema 21 (issue #738) adds `memory.path_pattern` and
 `applied_ops.changed` and moved FORWARD to 21 the same way: an older client
 would lose a path pattern when it updates or exports a row, so it REFUSES a
-v21 store. There is no downgrade: back up the v20 store first, and restore
-that backup if you must return to v20.
+v21 store. There is no downgrade: back up the v20 store first, and keep that
+file outside the backup folder, where the retention can delete it. To return to
+v20 (`restore` of an older client refuses a v21 destination, also with
+`--force`):
+
+1. Stop every client and the hub, and install the older version everywhere.
+2. Move `store.sqlite` out of the store folder, together with
+   `store.sqlite-wal` and `store.sqlite-shm` if they exist. Keep these files:
+   only they have what was written after the upgrade.
+3. Run `store.py restore --from <v20 backup>` with the older version.
+
 NUMBERING: #179's `entity_card` bump owns 17 as a STAMP-ONLY step; this
 PR's occurrence DDL renumbered 17 -> 18 at rebase because one integer can
 never carry two schema definitions (a `ver < 17` guard would skip the DDL

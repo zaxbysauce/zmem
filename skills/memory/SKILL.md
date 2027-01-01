@@ -67,10 +67,12 @@ The compatibility guard uses
 `FORWARD_COMPAT_SCHEMA_VERSION`, whose current forward ceiling is 21.
 
 Schema 20 adds a per-row `state_rev` for authoritative ingest. Schema 21 adds
-the optional path pattern of a memory. Update every client that shares the
-store before a v21 client opens it. Clients with a forward ceiling of 20 refuse
-a migrated store. Back up the v20 store before upgrading and use that backup if
-you must return to v20.
+the optional path pattern of a memory and `applied_ops.changed`, the result
+that a replayed operation reports. Update every client that shares the store
+before a v21 client opens it. Clients with a forward ceiling of 20 refuse a
+migrated store. Back up the v20 store before upgrading. An older client also
+refuses to restore over a v21 store: `CUTOVER.md` in the repository has the
+steps to return to v20.
 
 The detailed historical guidance also documents the verified Codex hook
 matcher, checkpoint hazard verbs, and unsupported ZCode SubagentStart and

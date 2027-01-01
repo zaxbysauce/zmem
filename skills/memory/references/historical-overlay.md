@@ -2727,7 +2727,9 @@ flag the backup always runs. Also single-flighted (its own lockfile).
 ```
 <interpreter> <store.py> restore --from <snapshot.sqlite> [--force] [--out-dir DIR]
 ```
-Refuses unless `--force` when a store already exists. The snapshot is staged
+Refuses unless `--force` when a store already exists. A store with a newer
+schema than the client supports is refused also with `--force`: stop all
+clients and move that store and its sidecars away first. The snapshot is staged
 on a private copy and **proven** before anything replaces the live store: its
 own `integrity_check`, its identity (the v1 core columns), a migration to the
 running schema, and a semantic required-shape proof against a fresh store

@@ -221,15 +221,22 @@ This works in local mode, for tools that name one `file_path`. In remote mode
 `add` and `update` refuse the options. A keyed automatic capture
 (`--capture-op-id`) refuses `--path-pattern` too.
 
-Rows with different patterns are not merged by `update` or `consolidate`. When
-`add` finds an equal memory, that memory keeps its own pattern and the command
+Two rows with different patterns are never merged by `update`, `consolidate`,
+`ingest-jsonl`, or `promote-store`; a row without a pattern differs from a row
+with one. `add` is the exception, because it does not replace a row of its own
+and a repeated capture must not store a copy each time. When `add` finds an equal memory, that memory keeps its own pattern and the command
 prints a note; `--json` has a `path_pattern_not_applied` warning. `get --json`
 shows `path_pattern`; `search --json` and `recall --json` show it on rows that
-have one.
+have one. A bounded `recall` (`--max-response-bytes`, `--max-total-rows`,
+`--max-render-tokens`, `--ids-only`, `--cursor`) does not show it.
 
 `export-jsonl` writes a pattern as its own `memory_path_pattern` record, and
 `ingest-jsonl` gives it to a row that the file adds. A row that is already in
 the store keeps its own pattern, and a file without the record clears nothing.
+With `--trust untrusted-peer` no row gets a pattern, because a match skips the
+relevance check. `import-dataset`, `promote-store` and `import-store.py` copy
+the patterns of their source, like its confidence and trust, so use them only
+with a source that you trust.
 An older client reports the record as a malformed line, and with `--strict` it
 refuses the file. `export-dataset` uses dataset version 2 when a row has a
 pattern, which an older `import-dataset` refuses.
