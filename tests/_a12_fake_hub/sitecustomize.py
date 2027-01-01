@@ -38,7 +38,8 @@ def _capped(query, arguments):
         # The rows that a card stands for come back when no card is selected.
         "card": ([dict(glob, id="g-card", type="entity_card",
                        source_ref="card:e1")] if cap
-                 else [dict(_ROW, id="p0"), dict(_ROW, id="p1")]),
+                 else [dict(_ROW, id="p0"), dict(_ROW, id="p1")]
+                 )[:arguments["limit"]],
         "crowded": ([dict(glob, id="g%d" % i) for i in range(min(10, cap))]
                     + [dict(_ROW, id="p%d" % i) for i in range(5)]
                     )[:arguments["limit"]],

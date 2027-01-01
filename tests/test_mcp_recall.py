@@ -149,6 +149,31 @@ def _argv(hub, tools=None, **args):
     return (seen[0] if seen else None), answer
 
 
+class _Argv(Exception):
+    pass
+
+
+def _preview(hub, **args):
+    """One page of the store for the argv that ``recall_preview`` builds.
+
+    The hub measures a page with the real MCP SDK, which is absent here.
+    """
+    async def stop(argv, **_kwargs):
+        raise _Argv(argv)
+
+    with mock.patch.object(hub.module, "_run_store_async", stop):
+        try:
+            answer = asyncio.run(hub.call("recall_preview", query=QUERY, **args))
+        except _Argv as seen:
+            argv = seen.args[0]
+        else:
+            raise AssertionError(answer)
+    done = subprocess.run([sys.executable, str(STORE_PY), *argv], text=True,
+                          capture_output=True, encoding="utf-8", timeout=120)
+    assert done.returncode == 0, done.stdout + done.stderr
+    return json.loads(done.stdout)
+
+
 def _nothing(_conn):
     pass
 
@@ -216,6 +241,85 @@ def test_all_namespaces_bounds_the_global_rows_inside_the_limit():
             assert len(answer["results"]) == cap + min(3, 5 - cap), (
                 cap, _ids(answer))
         assert _counted(hub) <= {*plain, "p0", "p1", "p2"}
+
+
+def test_a_bounded_list_keeps_the_order_of_one_scale():
+    def seed(conn):
+        _seed_projects(conn)
+        for i in range(20):
+            _add(conn, "g%02d" % i, GLOBAL, "quokka ledger rule%02d" % i)
+
+    with _hub(seed) as hub:
+        plain = _ids(_ask(hub, namespace="*", limit=5))
+        assert all(mid[0] == "g" for mid in plain), plain
+        answer = _ids(_ask(hub, namespace="*", limit=5, global_limit=2))
+        # The project rows match worse, so they follow the global rows.
+        assert answer[:2] == plain[:2] and len(answer) == 5, answer
+
+    def seed_strong(conn):
+        seed(conn)
+        _add(conn, "p-top", PROJECT, "quokka ledger")
+
+    with _hub(seed_strong) as hub:
+        plain = _ids(_ask(hub, namespace="*", limit=5))
+        assert plain[0] == "p-top" and plain[2][0] == "g", plain
+        answer = _ids(_ask(hub, namespace="*", limit=5, global_limit=1))
+        assert answer[:2] == plain[:2] and len(answer) == 5, answer
+
+
+def test_a_larger_bound_does_not_narrow_the_search_of_the_others():
+    def seed(conn):
+        for i in range(20):
+            _add(conn, "g%02d" % i, GLOBAL, "quokka ledger rule%02d" % i)
+        # The best project row is not among the first text matches.
+        for i in range(8):
+            _add(conn, "p%d" % i, PROJECT, "quokka ledger draft note%d" % i,
+                 confidence=0.3)
+        _add(conn, "p-best", PROJECT, "quokka ledger closes every friday",
+             confidence=1.0)
+
+    with _hub(seed) as hub:
+        for cap in (0, 1, 4):
+            answer = _ask(hub, namespace="*", limit=5, global_limit=cap)
+            others = [mid for mid in _ids(answer) if mid[0] == "p"]
+            assert len(others) == 5 - cap, (cap, _ids(answer))
+            assert others[0] == "p-best", (cap, _ids(answer))
+
+
+def test_a_preview_bounds_its_candidates():
+    def seed(conn):
+        _seed_projects(conn)
+        for i in range(20):
+            _add(conn, "g%02d" % i, GLOBAL, "quokka ledger rule%02d" % i)
+
+    with _hub(seed) as hub:
+        for namespace in (PROJECT, "*"):
+            for cap in (0, 2):
+                pages, cursor = [], None
+                while not pages or cursor:
+                    page = _preview(hub, namespace=namespace, global_limit=cap,
+                                    max_total_rows=2, cursor=cursor)
+                    pages.append(_ids(page))
+                    cursor = page["next_cursor"]
+                    assert len(pages) <= 3, pages
+                # The bound is for all pages together, not for each page.
+                assert sorted(sum(pages, []))[-3:] == ["p0", "p1", "p2"], pages
+                assert sum(map(len, pages)) == 3 + cap, (namespace, cap, pages)
+        assert _counted(hub) == set()
+
+
+def test_an_older_store_gives_a_clear_error():
+    async def old_store(argv, **_kwargs):
+        return {"ok": False, "returncode": 2, "stdout": "",
+                "stderr": "usage: store.py [-h]\nstore.py: error: "
+                          "unrecognized arguments: " + " ".join(argv[-2:])}
+
+    with _hub(_nothing) as hub, mock.patch.object(
+            hub.module, "_run_store_async", old_store):
+        answer = asyncio.run(hub.call(
+            "recall", query=QUERY, namespace="*", global_limit=0))
+    assert set(answer) == {"error"}, answer
+    assert "ZMEM_HOME predates this server" in answer["error"], answer
 
 
 def test_a_bound_that_is_not_reached_does_not_change_the_ranking():
