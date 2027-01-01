@@ -264,6 +264,8 @@ The cut of an older hub's answer has these limits:
 - The hub leaves out the project rows that an entity card stands for. When
   `zmem_recall` then removes or cuts that card, the answer says that project rows
   can be missing.
+- In a search of all namespaces `limit` counts the ranked rows. Linked rows,
+  earlier versions and belief heads come on top, as on the hub.
 - In a search of all namespaces some linked rows, earlier versions and belief
   heads can be missing, because the hub chooses them from all the rows that it
   read. The answer gives the number of withheld earlier versions that were left
