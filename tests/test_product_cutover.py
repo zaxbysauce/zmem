@@ -703,11 +703,10 @@ def test_every_sqlite_column_is_compared_or_named():
 
 def test_every_meta_key_is_compared_or_named():
     """A receipt or a fence in ``meta`` that a restore lost must be seen."""
-    from schema_meta import CONVENTION_META_PREFIXES
-    from storelib import beliefs, capture_write, correction, cutover, purge, readonly
+    from storelib import backup, beliefs, capture_write, correction, cutover, purge, readonly
 
     families = (capture_write._RECEIPT_PREFIX, correction._RECEIPT_PREFIX,
-                beliefs.RETRACTED_META_PREFIX, *CONVENTION_META_PREFIXES)
+                beliefs.RETRACTED_META_PREFIX, *backup.CONVENTION_META_PREFIXES)
     keys = {*purge._FIXED_META_KEYS, *(f"{family}x" for family in families), "a_new_key"}
     assert capture_write._RECEIPT_FLOOR in keys
     with _case() as case, mock.patch.object(readonly, "open_readonly", _open_unchecked):
