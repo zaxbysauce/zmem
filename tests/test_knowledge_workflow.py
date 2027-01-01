@@ -1426,6 +1426,122 @@ class CaptureDrainTests(unittest.TestCase):
                 self.assertIn(result["pointer"]["op_id"],
                               env.delivery.receipts())
 
+    def test_stake_of_another_capture_is_not_replaced(self):
+        """#632: a local capture of new text stakes while a remote capture
+        still runs, and has not touched the journal yet.  Its stake stays; the
+        remote reply still tells what happened to its own op."""
+        ref = "knowledge:notes:run-notes"
+        other = prepare_document("notes", "run-notes", NOTE_V2)
+        for step, hub, status in (
+                ("mark", _UnsupportedHub(), "pending"),
+                ("enqueue", _PointerHub(), "applied"),
+                ("apply", _PointerHub(), "applied"),
+                ("apply", _PointerHub(apply_ok=False), "queued"),
+                ("apply", _RejectingHub(), "rejected"),
+                ("flush", _PointerHub(), "applied"),
+                ("flush", _RejectingHub(), "rejected")):
+            with self.subTest(step=step, status=status):
+                env = _Env()
+                owner, name = {
+                    "mark": (env.journal, "mark"),
+                    "enqueue": (env.delivery, "enqueue"),
+                    "apply": (hub, "apply_knowledge_ops"),
+                    "flush": (workflow, "flush")}[step]
+                original = getattr(owner, name)
+                stakes = []
+
+                def rival_stakes(*args, _run=original, _env=env,
+                                 _stakes=stakes, **kwargs):
+                    answer = _run(*args, **kwargs)
+                    if not _stakes:
+                        _stakes.append(_env.delivery.set_intent(
+                            ref=ref, namespace="user:global", fields={
+                                "target": "notes", "key": "run-notes",
+                                "digest": other.digest,
+                                "locator": other.locator, "version": 4,
+                                "expected_row_id": "local-row-3",
+                                "row_id": None, "state": "staked",
+                                "op_id": None, "staked": True}))
+                    return answer
+
+                with mock.patch.object(owner, name, rival_stakes):
+                    result = workflow.capture(
+                        target_id="notes", logical_key="run-notes",
+                        text=NOTE_V1, mode="remote", config=env.config(),
+                        journal=env.journal, delivery=env.delivery, http=hub)
+                self.assertEqual(
+                    env.delivery.get_intent(ref, namespace="user:global"),
+                    stakes[0])
+                self.assertEqual(result["pointer"]["status"], status)
+                self.assertEqual(result["ok"], status == "applied", result)
+                self.assertIn("another capture", result["warning"])
+                self.assertTrue(result["next_actions"])
+
+    def test_remote_capture_records_its_own_op(self):
+        """The record of the command's own op is replaced at each step, also
+        after the inner flush wrote it, and there is no warning."""
+        for hub, status, row_id in (
+                (_PointerHub(), "applied", "row-2"),
+                (_PointerHub(apply_ok=False), "queued", None),
+                (_RejectingHub(), "cas_stale", None)):
+            with self.subTest(status=status):
+                env = _Env()
+                result = workflow.capture(
+                    target_id="notes", logical_key="run-notes", text=NOTE_V1,
+                    mode="remote", config=env.config(), journal=env.journal,
+                    delivery=env.delivery, http=hub)
+                record = env.delivery.get_intent(
+                    "knowledge:notes:run-notes", namespace="user:global")
+                self.assertEqual(
+                    {name: record[name] for name in (
+                        "state", "row_id", "version", "op_id", "digest")},
+                    {"state": status, "row_id": row_id, "version": 1,
+                     "op_id": result["pointer"]["op_id"],
+                     "digest": result["digest"]})
+                self.assertNotIn("warning", result)
+
+    def test_rejection_of_an_entry_ended_meanwhile(self):
+        """#632: the hub rejects an op, and another worker ends its journal
+        entry before the quarantine.  The flush goes on, and reports only a
+        quarantine of this text."""
+        other = prepare_document("notes", "run-notes", NOTE_V2)
+        who = {"target_id": "notes", "logical_key": "run-notes",
+               "namespace": "user:global"}
+        for ended, latest_state in (("applied", "applied"),
+                                    ("other text", "quarantined")):
+            with self.subTest(ended=ended):
+                env = _Env()
+                queued = workflow.capture(
+                    text=NOTE_V1, mode="remote", config=env.config(),
+                    journal=env.journal, delivery=env.delivery,
+                    http=_PointerHub(apply_ok=False), **who)
+                self.assertEqual(queued["pointer"]["status"], "queued")
+                mark = env.journal.mark
+
+                def rival_ends(_mark=mark, _env=env, _ended=ended, **kwargs):
+                    if _ended == "applied":
+                        _mark(**{**kwargs, "state": "applied"})
+                    else:
+                        _mark(state="quarantined", **who)
+                        _env.journal.record_intent(
+                            locator=other.locator, digest=other.digest, **who)
+                        _mark(state="quarantined", **who)
+                    return _mark(**kwargs)
+
+                with mock.patch.object(env.journal, "mark", rival_ends):
+                    result = workflow.flush(
+                        journal=env.journal, delivery=env.delivery,
+                        http=_RejectingHub())
+                self.assertEqual(
+                    [row["op_id"] for row in result["rejected"]],
+                    [queued["pointer"]["op_id"]])
+                self.assertEqual(result["journal_quarantined"], [])
+                self.assertEqual(env.delivery.pending(), [])
+                self.assertEqual(
+                    env.journal.entry_for("notes", "run-notes",
+                                          namespace="user:global").state,
+                    latest_state)
+
     def test_capture_whole_call_denial_is_terminal(self):
         from knowledge.delivery import (
             NONRETRYABLE_DENIAL_REASONS as _DENIALS)
