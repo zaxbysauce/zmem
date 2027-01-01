@@ -11,6 +11,7 @@ Run: python tests/test_product_relink.py
 from __future__ import annotations
 
 import atexit
+import concurrent.futures
 import contextlib
 import functools
 import hashlib
@@ -41,6 +42,8 @@ WAIT_S = 120
 DIM = 16  # the width of the ``fake`` profile
 HAVE_VEC = (importlib.util.find_spec("sqlite_vec") is not None
             and hasattr(sqlite3.Connection, "enable_load_extension"))
+# The CI job installs sqlite-vec, so a run without it there is a hole.
+assert HAVE_VEC or os.environ.get("GITHUB_ACTIONS") != "true", "CI needs sqlite-vec"
 
 # No word is in two texts, so no write can fold one row into another.
 TEXTS = {
@@ -92,6 +95,26 @@ rekey._commit = commit_and_die
 BAD_SNAPSHOT = """
 backup.counts_agree = lambda *counts: (False, "row count mismatch")
 """
+LOST_SNAPSHOT = SECOND_KEY % "backup.apply_retention(newer_snapshot(), 1)" + """
+def newer_snapshot():
+    folder = backup._ensure_backup_dir()
+    newer = folder / "store-newer.sqlite"
+    newer.touch()
+    os.utime(newer, (4102444800, 4102444800))
+    return folder
+"""
+# Neither process starts its repair before the other one is ready.
+TOGETHER = """
+import time
+apply = cli.apply_vector_relink
+def apply_together(conn, path, token):
+    gate = path.parent.parent
+    (gate / f"ready-{os.getpid()}").touch()
+    while len(list(gate.glob("ready-*"))) < 2:
+        time.sleep(0.01)
+    return apply(conn, path, token)
+cli.apply_vector_relink = apply_together
+"""
 
 
 def _env(folder, **changes):
@@ -112,7 +135,8 @@ def _cli(folder, *argv, code=0, fault=None, **changes):
         [sys.executable, "-X", "utf8", *start, *argv], env=_env(folder, **changes),
         stdin=subprocess.DEVNULL, capture_output=True, text=True,
         encoding="utf-8", timeout=WAIT_S)
-    assert done.returncode == code, (argv, done.returncode, done.stdout, done.stderr)
+    assert code is None or done.returncode == code, (
+        argv, done.returncode, done.stdout, done.stderr)
     return done
 
 
@@ -139,9 +163,9 @@ def _db(folder):
         conn.close()
 
 
-def _change(folder, sql, *values):
+def _change(folder, sql, mid):
     with _db(folder) as conn:
-        conn.execute(sql, values)
+        conn.execute(sql, {"id": mid, "blob": struct.pack(f"<{DIM}f", *[0.25] * DIM)})
         assert conn.total_changes, sql
 
 
@@ -157,6 +181,12 @@ def _tables(folder):
                 for name, sql in conn.execute(
                     "SELECT name, sql FROM sqlite_master WHERE type='table'").fetchall()
                 if not (sql or "").upper().startswith("CREATE VIRTUAL")}
+
+
+def _own(name, tables):
+    """The rows of a table without the counters that vec0 keeps for itself."""
+    return [row for row in tables[name] if name != "sqlite_sequence"
+            or not row[0].startswith("memory_vec_")]
 
 
 def _files(folder):
@@ -240,8 +270,9 @@ def test_preview():
     assert plan["excluded"] == {"text_only": 1, "dimension_mismatch": 1,
                                 "model_mismatch": 1, "invalid_blob": 1}
     if HAVE_VEC:  # the census command does not run without it
+        # On a copy, because it can leave empty -wal and -shm files.
         census = json.loads(
-            _cli(folder, "reembed", "--check", "--json", code=1).stdout)
+            _cli(_store()[0], "reembed", "--check", "--json", code=1).stdout)
         assert census["generation"] == plan["generation"]
         assert census["categories"]["embedded_missing_key"]["count"] == 6
     assert len(plan["token"]) == 64
@@ -294,7 +325,7 @@ def test_apply():
                                    "mutation_generation": str(answer["generation"])}
     for name in before:
         if name != "meta" and not name.startswith("memory_vec"):
-            assert after[name] == before[name], name
+            assert _own(name, after) == _own(name, before), name
 
     # The snapshot is the store from just before the change.
     snapshot, = _snapshots(folder)
@@ -323,47 +354,60 @@ def test_apply():
     assert _tables(folder) == after and _snapshots(folder) == [snapshot]
 
 
-def _replace_file(folder, mid):
+def test_concurrent_apply():
+    """AC2: of two processes with one token, exactly one repairs the store."""
+    folder, ids, written = _store()
+    keys, plan = _keys(folder), _relink(folder)
+    with concurrent.futures.ThreadPoolExecutor(2) as pool:
+        answers = [job.result() for job in [
+            pool.submit(_relink, folder, "--token", plan["token"],
+                        code=None, fault=TOGETHER) for _ in range(2)]]
+    # The other one is refused, or it is busy when the first one is slow.
+    won, lost = sorted(answers, key=lambda answer: answer["status"] != "ok")
+    assert won["status"] == "ok" and won["generation"] == plan["generation"] + 1
+    assert lost["status"] == "refused" or "locked" in lost["reason"], lost
+    assert _keys(folder) == sorted(
+        keys + [(ids[name], written[ids[name]]) for name in LOST])
+    assert dict(_tables(folder)["meta"])["mutation_generation"] == str(won["generation"])
+    assert len(_snapshots(folder)) == 1
+
+
+def _replace_file(folder):
     """The same bytes, the same generation, but another store file."""
     shutil.copyfile(folder / "store.sqlite", folder / "other")
     os.replace(folder / "other", folder / "store.sqlite")
 
 
-def _changed(sql, *values):
-    return lambda folder, mid: _change(folder, sql, *values, mid)
-
-
-def _meta(sql):
-    return lambda folder, mid: _change(folder, sql)
-
-
 STALE = {
-    "another blob of the same length": _changed(
-        "UPDATE memory SET embedding=? WHERE id=?", struct.pack(f"<{DIM}f", *[0.25] * DIM)),
-    "another text": _changed("UPDATE memory SET content='Rewritten' WHERE id=?"),
-    "another revision": _changed("UPDATE memory SET tags='moved' WHERE id=?"),
-    "another model": _changed("UPDATE memory SET embedding_model='other' WHERE id=?"),
-    "a retired row": _changed(
-        "UPDATE memory SET superseded_at='2026-01-01T00:00:00Z' WHERE id=?"),
-    "a key that is back": _changed(
+    "another blob of the same length":
+        "UPDATE memory SET embedding=:blob WHERE id=:id",
+    "another text": "UPDATE memory SET content='Rewritten' WHERE id=:id",
+    "another revision": "UPDATE memory SET tags='moved' WHERE id=:id",
+    "another model": "UPDATE memory SET embedding_model='other' WHERE id=:id",
+    "a retired row":
+        "UPDATE memory SET superseded_at='2026-01-01T00:00:00Z' WHERE id=:id",
+    "a key that is back":
         "INSERT INTO memory_vec(embedding, memory_id) "
-        "SELECT embedding, id FROM memory WHERE id=?"),
-    "another write": _meta(
-        "UPDATE meta SET value=value+1 WHERE key='mutation_generation'"),
-    "a restored store": _meta(
-        "INSERT INTO meta(key, value) VALUES ('store_incarnation', 'f00d')"),
-    "a store made anew": _meta(
-        "UPDATE meta SET value='2020-01-01T00:00:00Z' WHERE key='created_at'"),
-    "another file": _replace_file,
+        "SELECT embedding, id FROM memory WHERE id=:id",
+    "another write":
+        "UPDATE meta SET value=value+1 WHERE key='mutation_generation'",
+    "a restored store":
+        "INSERT INTO meta(key, value) VALUES ('store_incarnation', 'f00d')",
+    "a store made anew":
+        "UPDATE meta SET value='2020-01-01T00:00:00Z' WHERE key='created_at'",
+    "another file": None,
 }
 
 
 def test_reverse():
     """AC3: a stale plan or a failure leaves no partial change behind."""
-    for name, change in STALE.items():
+    for name, sql in STALE.items():
         folder, ids, _ = _store()
         token = _relink(folder)["token"]
-        change(folder, ids["lost"])
+        if sql is None:
+            _replace_file(folder)
+        else:
+            _change(folder, sql, ids["lost"])
         before = _tables(folder)
         assert _relink(folder, "--token", token, code=1)["status"] == "refused", name
         assert _tables(folder) == before, name
@@ -389,6 +433,11 @@ def test_reverse():
     blocked.write_text("", encoding="utf-8")
     _relink(folder, "--token", token, code=2, ZMEM_BACKUP_DIR=str(blocked))
     assert _tables(folder) == before and _snapshots(folder) == known
+
+    # Nor when the retention of a backup deletes the snapshot meanwhile.
+    answer = _relink(folder, "--token", token, code=2, fault=LOST_SNAPSHOT)
+    assert "recovery snapshot is gone" in answer["reason"]
+    assert _tables(folder) == before
 
     # None of this used the token: the plan is still exact. Its snapshot
     # brings the earlier state back, and does not bring the token back.
