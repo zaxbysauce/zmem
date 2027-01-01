@@ -277,6 +277,100 @@ class ProcedureLifecycleTests(unittest.TestCase):
             ).fetchone()
         self.assertTrue((Path(archive) / "SKILL.md").is_file())
 
+    def _rescan(self, command, env, expected_code=0):
+        done = subprocess.run([*command, "rescan-secrets", "--apply"], env=env,
+                              capture_output=True, encoding="utf-8", timeout=120)
+        self.assertEqual(done.returncode, expected_code, done.stderr)
+        self.assertEqual(len(done.stdout.splitlines()), 1, done.stdout)
+        return json.loads(done.stdout), done.stderr
+
+    def _leak(self, db, memory_id):
+        """Put a made-up token in a source, as an old client could store it."""
+        token = "ghp_" + "AbCdEfGhIjKlMnOpQrSt" + "UvWxYz0123456789"
+        with closing(sqlite3.connect(db)) as conn:
+            conn.execute("UPDATE memory SET content = content || ? WHERE id=?",
+                         (" with " + token, memory_id))
+            conn.commit()
+
+    def test_rescan_retires_the_procedure_of_a_redacted_memory(self) -> None:
+        # Issue #772 item 63.
+        command, env, db, _procedure_id, installed = self._seed_cli_installed_procedure()
+        for source in ("success-one", "counterexample"):
+            self._leak(db, source)
+        reply, _ = self._rescan(command, env)
+        self.assertEqual(reply["ids"], ["counterexample", "success-one"])
+        self.assertNotIn("procedure_retirement_error", reply)
+        self.assertFalse(installed.exists())
+
+    def test_rescan_retires_the_procedure_of_a_neighbour_that_got_tags(self) -> None:
+        command, env, db, procedure_id, installed = self._seed_cli_installed_procedure()
+        with closing(sqlite3.connect(db)) as conn:
+            conn.row_factory = sqlite3.Row
+            self.assertEqual(procedure_status(conn, procedure_id)[0], "current")
+        # The link lane needs a model. Stand in for its tag change only.
+        script = self.root / "rescan_with_tags.py"
+        script.write_text(
+            "import sys\n"
+            f"sys.path.insert(0, {str(STORE_SCRIPTS)!r})\n"
+            "from storelib import cli\n"
+            "def rescan(conn, *, apply):\n"
+            "    conn.execute(\"UPDATE memory SET tags='new-tag' WHERE id='success-two'\")\n"
+            "    conn.commit()\n"
+            "    return {'mode': 'apply', 'rows_scanned': 4, 'rows_needing_review': 1,\n"
+            "            'ids': ['another-row']}\n"
+            "cli.rescan_secrets = rescan\n"
+            "sys.argv = ['store.py', *sys.argv[1:]]\n"
+            "cli.main()\n", encoding="utf-8")
+        reply, _ = self._rescan([command[0], str(script)], env)
+        self.assertEqual(reply["ids"], ["another-row"])
+        self.assertFalse(installed.exists())
+
+    def test_rescan_names_a_procedure_that_it_could_not_retire(self) -> None:
+        command, env, db, _procedure_id, installed = self._seed_cli_installed_procedure()
+        self._leak(db, "success-one")
+        blocker = installed.parent.with_name(installed.parent.name + "-retired")
+        blocker.write_text("not a directory", encoding="utf-8")
+        # The second run has no row to redact, but the procedure is still active.
+        for ids in (["success-one"], []):
+            reply, stderr = self._rescan(command, env, expected_code=6)
+            self.assertEqual(reply["ids"], ids)
+            self.assertEqual(reply["procedure_retirement_error"],
+                             "procedure_retirement_incomplete")
+            self.assertIn(installed.name, stderr)
+            self.assertTrue(installed.is_dir())
+        blocker.unlink()
+        reply, _ = self._rescan(command, env)
+        self.assertNotIn("procedure_retirement_error", reply)
+        self.assertFalse(installed.exists())
+
+    def test_rescan_names_an_edited_copy_that_stays_active(self) -> None:
+        command, env, db, _procedure_id, installed = self._seed_cli_installed_procedure()
+        self._leak(db, "success-one")
+        with (installed / "SKILL.md").open("a", encoding="utf-8") as handle:
+            handle.write("an edit of the user\n")
+        for ids in (["success-one"], []):
+            reply, stderr = self._rescan(command, env)
+            self.assertEqual(reply["ids"], ids)
+            self.assertEqual(reply["procedure_retirement_error"],
+                             "edited skill kept active: " + installed.name)
+            self.assertIn(str(installed), stderr)
+        self.assertTrue(installed.is_dir())
+        shutil.rmtree(installed)
+        reply, _ = self._rescan(command, env)
+        self.assertNotIn("procedure_retirement_error", reply)
+
+    def test_a_retirement_report_masks_a_credential_in_a_path(self) -> None:
+        # The name of an old skill can quote a token that a newer rule knows.
+        token = "ghp_" + "abcdefghijklmnopqrst" + "uvwxyz0123456789"
+        path = self.root / "skills" / ("zmem-procedure-" + token)
+        result = {"retired": [], "preserved": [], "failed": [f"{path}: no access"]}
+        stderr = io.StringIO()
+        with patch.object(procedures, "reconcile_all_installed_procedures",
+                          return_value=result), redirect_stderr(stderr):
+            self.assertFalse(procedure_cli.reconcile_after_source_change(self.conn))
+        self.assertIn("no access", stderr.getvalue())
+        self.assertNotIn(token, stderr.getvalue())
+
     def test_install_does_not_replace_a_concurrently_created_directory(self) -> None:
         from storelib import procedures
 
