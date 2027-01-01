@@ -1372,6 +1372,60 @@ class CaptureDrainTests(unittest.TestCase):
             delivery=env.delivery, http=hub)
         self.assertEqual(read["content"], NOTE_V1.rstrip("\n") + "\n")
 
+    def test_entry_ended_by_another_capture_is_not_marked(self):
+        """#632: a local capture of new text can end the entry of a remote
+        capture that still runs.  The hub has the pointer, so the reply is a
+        success, and the entry of the other text stays as it is."""
+        other = prepare_document("notes", "run-notes", NOTE_V2)
+        mine = prepare_document("notes", "run-notes", NOTE_V1)
+        who = {"target_id": "notes", "logical_key": "run-notes",
+               "namespace": "user:global"}
+
+        def end_entry(journal, record_other):
+            journal.mark(state="quarantined", **who)
+            if record_other:
+                journal.record_intent(locator=other.locator,
+                                      digest=other.digest, **who)
+                journal.mark(state="doc_verified", **who)
+                journal.mark(state="pointer_queued", **who)
+
+        for step, record_other in (("enqueue", True), ("apply", True),
+                                   ("apply", False)):
+            with self.subTest(step=step, record_other=record_other):
+                env = _Env()
+                hub = _PointerHub()
+                owner, name = ((env.delivery, "enqueue")
+                               if step == "enqueue"
+                               else (hub, "apply_knowledge_ops"))
+                original = getattr(owner, name)
+
+                def meanwhile(*args, _run=original, _env=env,
+                              _other=record_other, **kwargs):
+                    answer = _run(*args, **kwargs)
+                    end_entry(_env.journal, _other)
+                    return answer
+
+                with mock.patch.object(owner, name, meanwhile):
+                    result = workflow.capture(
+                        target_id="notes", logical_key="run-notes",
+                        text=NOTE_V1, mode="remote", config=env.config(),
+                        journal=env.journal, delivery=env.delivery, http=hub)
+                latest = env.journal.entry_for("notes", "run-notes",
+                                               namespace="user:global")
+                self.assertEqual(
+                    (latest.digest, latest.state),
+                    (other.digest, "pointer_queued") if record_other
+                    else (mine.digest, "quarantined"))
+                self.assertTrue(result["ok"], result)
+                self.assertEqual(result["pointer"]["status"], "applied")
+                self.assertEqual(result["journal_state"],
+                                 None if record_other else "quarantined")
+                # Delivered once, and the receipt is kept.
+                self.assertEqual(env.delivery.pending(), [])
+                self.assertEqual(len(hub.ops_seen), 1)
+                self.assertIn(result["pointer"]["op_id"],
+                              env.delivery.receipts())
+
     def test_capture_whole_call_denial_is_terminal(self):
         from knowledge.delivery import (
             NONRETRYABLE_DENIAL_REASONS as _DENIALS)
