@@ -350,8 +350,8 @@ def test_preview_budget():
         assert len(_expansion(opened)["original_ranks"]) == len(opened["results"]) == 2
         # The page limit counts the report in its final form.
         assert _expansion(opened)["added_tokens"] > 100
-        page = ("recall", "--query", *query[:-1], "--namespace", HERE, "--json",
-                "--no-hybrid", "--no-mmr", "--no-bump", "--expand")
+        page = ("recall", "--namespace", HERE, "--json", "--no-hybrid", "--no-mmr",
+                "--no-bump", "--expand", "--query", *query[:-1])
         size = len(store.run(*page, "60000").stdout.encode("utf-8"))
         smaller = store.run(*page, str(size - 1)).stdout
         assert len(smaller.encode("utf-8")) < size and target in smaller, smaller
