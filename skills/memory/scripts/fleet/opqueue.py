@@ -20,6 +20,7 @@ import hashlib
 import json
 import logging
 import os
+import shlex
 import sys
 import time
 import uuid
@@ -314,6 +315,7 @@ def refusal_metadata(entry: Mapping[str, Any]) -> dict[str, str]:
     if error not in ("namespace_not_allowed", NAMESPACE_SECRET_LIKE,
                      "capability_denied", "dependency_not_committed",
                      "vector_preparation_retry", "invalid_operation",
+                     "operation_too_large",
                      "principal_map_unavailable"):
         error = "operation_rejected"
     return {"op": op, "error": error}
@@ -359,6 +361,33 @@ def _append_loss_journal(journal: Path, records: list[dict[str, Any]],
         os.fsync(handle.fileno())
     _harden(journal)
     _sync_parent_directory(journal)
+
+
+def _archive_refusals(journal: Path, records: list[dict[str, Any]],
+                      max_bytes: int) -> None:
+    """Archive refusals, or name the step that makes room (issue #768).
+
+    No record is removed here: the refusals are the only trace of writes that
+    were never stored, so the operator moves them away."""
+    try:
+        _append_loss_journal(journal, records, max_bytes)
+    except QueueOverflowError as exc:
+        needed = _rows_size(records)
+        if needed > max_bytes:
+            # An empty archive is too small as well, so a move cannot help.
+            with contextlib.suppress(FileNotFoundError):
+                needed += journal.stat().st_size
+            step = ("raise the limit: set ZMEM_OPQUEUE_REFUSED_MAX_BYTES="
+                    f"{2 * needed}")
+        else:
+            # Not *.jsonl: doctor and cutover read each such file as a queue.
+            target = journal.with_name(
+                f"{journal.name}.{time.strftime('%Y%m%dT%H%M%S')}-"
+                f"{uuid.uuid4().hex[:8]}.old")
+            step = "move the archive away, which keeps its records. To do so, run: " + (
+                f'move "{journal}" "{target}"' if os.name == "nt"
+                else shlex.join(["mv", str(journal), str(target)]))
+        raise QueueOverflowError(f"{exc}. To queue again, {step}") from exc
 
 
 def _rows_size(rows: list[dict[str, Any]]) -> int:
@@ -411,7 +440,8 @@ def _trim_expired_journal(journal: Path, records: list[dict[str, Any]],
         "removed_records": removed_records(rows) + len(settled)}])
     needed = _rows_size([*kept, *staged, *fresh])
     if torn:
-        needed += len(("\n" + torn).replace("\n", os.linesep).encode("utf-8"))
+        # A rewrite puts a blank line before it, and an append ends it.
+        needed += len(("\n" + torn + "\n").replace("\n", os.linesep).encode("utf-8"))
     if needed <= room and len(kept) == len(settled):
         return records
     if needed > room and torn:
@@ -646,7 +676,7 @@ def enqueue(principal: str, op: str, args: Mapping[str, Any],
             now = time.time()
             expiry_journal = expired_journal_path(principal, env)
             # Preserve durable refusal custody before touching expiry evidence.
-            _append_loss_journal(refused_journal_path(principal, env), [
+            _archive_refusals(refused_journal_path(principal, env), [
                 {"op_id": row["op_id"], "status": row["status"],
                  "refused_at": now, **refusal_metadata(row)}
                 for row in retired_rows if row.get("status") in REFUSAL_STATUSES
