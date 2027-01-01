@@ -1,6 +1,6 @@
 {
   "algorithm": "sha256-crlf-norm",
-  "digest": "c9ec5958678ee1597e5340f987c7d4038ae45d3241c1ce5204f375d5cf92e330",
+  "digest": "898b55c9833b6e74dca26e8a283e33e53d6c54131cf8d348690d220df120e9ee",
   "files": {
     ".agents/plugins/marketplace.json": "cb71dd42aaa26292ae5fa0098524d8e133e4df9cb44716b8f57f5a3b9dc82029",
     ".claude-plugin/marketplace.json": "cb6d87ae2a273a4be4dc1e5beb62227ac4e439a81f6a2612956ec4ef59b72464",
@@ -31,7 +31,7 @@
     "hermes-plugin/server/auth.py": "d140d6ce81d35e1851c9d11cd466bc88b993977384c920a9fcbc30f0cf30106b",
     "hermes-plugin/server/bind_guard.py": "3539d23ea8c2f9f4a60b398975e5cd79a8518aef3e61f86068b22f7eb0cf6372",
     "hermes-plugin/server/mcp_client.py": "3b28111cb7f758f65198c542aaea6a33003a81f95c738ee3a73d392f9167086b",
-    "hermes-plugin/server/mcp_server.py": "71573eaaff711995831b3d786c14792848f35331e61ac6e3231af17ee684b725",
+    "hermes-plugin/server/mcp_server.py": "6805031bd025318abfcb8d845cbe0742a37f5513c9b60e9944ecf1c1ac91525c",
     "hermes-plugin/server/postgres_add.py": "0df82cf2c9c0e581f116d90d702a2c297bf635fb761dc9c7238df3a4c902efbb",
     "hermes-plugin/server/postgres_passive.py": "d18cf0bd606edc210af18aa7f3c47ab0c24f98b7da9f24fceafb3b3f183be5c8",
     "hermes-plugin/server/requirements-embeddings.txt": "437505a8ebb55933f5b50e9334849e88a9ce0b57ee534c5f6864a5cda1f8aca6",
@@ -169,6 +169,7 @@
     "skills/memory/scripts/protocol.py": "cfd9d84621864ef1d0144d235dc2e05df330552eb57d98cb8678e101df73ecb4",
     "skills/memory/scripts/redaction.py": "abf222fb4089dc292c9551d2f23c200f552bb63d22924c50f12ee7718f6debc0",
     "skills/memory/scripts/requirements-training.txt": "87e2a26eba83329b6be02d566fea3feab9e887296d67b7bae4b34a4b60445c88",
+    "skills/memory/scripts/resident_reader.py": "ad12c77169bf8ef787329ad8412ce4dc2c1377b88daaa179d262c171f092d617",
     "skills/memory/scripts/schema_meta.py": "c30b549811d12759e6550c940ab5029920215ef2dcb4debf8b23a85d9c27d21b",
     "skills/memory/scripts/sidecar_lock.py": "e90b694d12bdb08c26a3bd229574ec8d82d01653ed51198086436092634b21d1",
     "skills/memory/scripts/store.py": "fdb1cb6b787fc36d21e081ecbe11b9dccb5b2c0fee3dfe9f2a698bcea439a69c",
