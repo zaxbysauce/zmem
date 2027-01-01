@@ -10,6 +10,7 @@ Run: python tests/test_a46_path_pattern.py
 from __future__ import annotations
 
 import atexit
+import contextlib
 import json
 import os
 import re
@@ -22,6 +23,8 @@ import time
 import traceback
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS_DIR = REPO_ROOT / "skills" / "memory" / "scripts"
@@ -195,9 +198,8 @@ def test_limit():
     from storelib import schema
     from storelib.inject import select_and_budget_for_injection
     long_ids = [box.add((text + " ") * 20, "long/**") for text in FIVE]
-    os.environ["ZMEM_PROJECT"] = str(box.project)
-    conn = schema.connect_path(box.db)
-    try:
+    with mock.patch.dict(os.environ, ZMEM_PROJECT=str(box.project)), \
+            contextlib.closing(schema.connect_path(box.db)) as conn:
         for budget in (90, 150, 1500):
             envelope = select_and_budget_for_injection(
                 conn, query="0042_add_col.sql", namespace=NS, moment="pretool",
@@ -208,9 +210,6 @@ def test_limit():
             shown = [mid for mid in long_ids if mid in envelope["rendered"]]
             assert len(shown) <= 2, envelope
         assert len(shown) == 2, "the setup cannot deliver long rows"
-    finally:
-        conn.close()
-        del os.environ["ZMEM_PROJECT"]
 
 
 def test_round_trip():
@@ -237,16 +236,13 @@ def _deliver(box, path=EDITED, session=None, project=None, **options):
     options.setdefault("pretool_input", {"file_path": str(path)
                                          if Path(path).is_absolute()
                                          else str(box.project / path)})
-    os.environ["ZMEM_PROJECT"] = str(project or box.project)
-    conn = schema.connect_path(box.db)
-    try:
+    options.setdefault("query", Path(path).name)
+    with mock.patch.dict(os.environ, ZMEM_PROJECT=str(project or box.project)), \
+            contextlib.closing(schema.connect_path(box.db)) as conn:
         return select_and_budget_for_injection(
-            conn, query=Path(path).name, namespace=NS,
+            conn, namespace=NS,
             session_id=session or "direct-%d" % _deliver.calls,
             data_dir=str(box.data), **options)
-    finally:
-        conn.close()
-        del os.environ["ZMEM_PROJECT"]
 
 
 def _shown(box, *ids, **options):
@@ -373,6 +369,29 @@ def test_edited_path():
         return
     assert _shown(box, *both, path="link/a.sql") == [], "a link leads outside"
     assert _shown(box, *both, path="near/a.sql") == [0], "a link stays inside"
+
+
+def test_other_host():
+    """The path of another host is refused before anything asks that host."""
+    import ntpath
+    from storelib import path_pattern
+    asked = []
+
+    def realpath(path):
+        asked.append(path)
+        return ntpath.normpath(path)
+
+    names = ("join", "splitdrive", "relpath", "isabs")
+    windows = SimpleNamespace(sep="\\", path=SimpleNamespace(
+        realpath=realpath, **{name: getattr(ntpath, name) for name in names}))
+    with mock.patch.object(path_pattern, "os", windows):
+        for path in (r"\\other\share\a.sql", "//other/share/a.sql"):
+            assert path_pattern.relative_path(path, r"C:\work") is None
+            assert asked == [], path
+        assert path_pattern.relative_path(r"C:\work\db\a.sql", r"C:\work") == "db/a.sql"
+        # A project that is itself on a share still works.
+        assert path_pattern.relative_path(
+            r"\\HOST\share\db\a.sql", "//host/share/") == "db/a.sql"
 
 
 def test_path_is_not_kept():
@@ -511,6 +530,21 @@ def test_row_that_recall_finds_too():
     assert weak not in text, text
 
 
+def test_row_of_the_recent_lane():
+    """Without a query the recent lane brings the row; it counts as such a row."""
+    box = Box()
+    rule, plain = box.add(RULE, FOLDER), box.add(FIVE[0])
+    envelope = _deliver(box, query="")
+    text = envelope["rendered"]
+    assert envelope["reason"] == "injected", envelope
+    assert -1 < text.find(rule) < text.find(plain), text
+    uses = "SELECT id, surfaced_count FROM memory"
+    assert dict(box.sql(uses)) == {rule: 1, plain: 1}, box.sql(uses)
+    # Only the pattern brings it here, and that is no sign of its use.
+    assert rule in _deliver(box)["rendered"]
+    assert dict(box.sql(uses))[rule] == 1, box.sql(uses)
+
+
 def test_budget():
     """A pattern row obeys the budget, and it is the last one to go."""
     box = Box()
@@ -602,6 +636,16 @@ def test_folds():
     box.ok("update", "--id", third, "--content", RULE)
     assert len(_live(box)) == 2, "the setup cannot fold at all"
 
+    # The same text as a row with a pattern: an update that clears the pattern
+    # stays apart, and an update that says nothing about patterns folds.
+    for flags, left in ((("--clear-path-pattern",), ["", FOLDER]), ((), [FOLDER])):
+        box = Box()
+        box.add(RULE, FOLDER)
+        moved = box.add(FIVE[0])
+        said = box.ok("update", "--id", moved, "--content", RULE, *flags)
+        assert sorted(p for _, p in _live(box)) == left, (flags, _live(box))
+        assert ("update fold skipped" in said) == bool(flags), said
+
 
 def test_consolidate():
     for patterns, left in (((FOLDER, None), 2), ((FOLDER, "db/**"), 2),
@@ -672,6 +716,110 @@ def test_import():
     assert _import(box, rows + [dict(mark[0], path_pattern="db/**")]).returncode == 0
     done = _import(box, records)
     assert box.pattern(rule) == "db/**" and "kept its own" in done.stderr, done.stderr
+
+
+def _quarantined(box):
+    return [json.loads(line) for path in (box.data / "quarantine").glob("*.jsonl")
+            for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+def _check_peer_import(*lane):
+    """A pattern skips the relevance floor, so a peer may not set one."""
+    source = Box()
+    rule = source.add(RULE, FOLDER)
+    records = _export(source)
+    assert any(r.get("kind") == "memory_path_pattern" for r in records)
+    peer = ("--trust", "untrusted-peer", "--allow-namespace", NS,
+            "--capture-mode", "auto", *lane)
+    box = Box()
+    done = _import(box, records, *peer)
+    assert done.returncode == 0, done.stderr
+    assert _live(box) == [(rule, "")], _live(box)
+    assert _shown(box, rule) == []
+    # An equal local memory gets no pattern, and an existing row keeps its own.
+    box = Box()
+    box.add(RULE)
+    assert _import(box, records, *peer).returncode == 0
+    assert {p for _, p in _live(box)} == {""}, _live(box)
+    box = Box()
+    own = [dict(r, path_pattern="db/**") if "path_pattern" in r else r
+           for r in records]
+    for file, flags in ((own, ()), (records, peer)):
+        assert _import(box, file, *flags).returncode == 0
+        assert _live(box) == [(rule, "db/**")], _live(box)
+    return rule, records, peer
+
+
+def test_peer_import():
+    rule, records, peer = _check_peer_import()
+    # A refused row of a peer is kept for a review, without its pattern.
+    box = Box()
+    bad = [dict(r, source_ref="file:/srv/notes/a.md") if r.get("id") == rule else r
+           for r in records]
+    assert _import(box, bad, *peer).returncode == 0
+    kept = _quarantined(box)
+    assert len(kept) == 1 and "path_pattern" not in kept[0]["row"], kept
+
+
+def test_strict_peer_import():
+    _check_peer_import("--strict")
+
+
+def test_quarantined_add():
+    """The record of a refused add has what a second add needs."""
+    box = Box()
+    for pattern in (("--path-pattern", "db\\"), ()):
+        said = json.loads(box.ok(
+            "add", "--namespace", NS, "--type", "lesson", "--content", RULE,
+            "--source-ref", "file:/srv/notes/a.md", "--capture-mode", "auto",
+            "--json", *pattern))
+        assert said["result"] == "quarantined", said
+    rows = [record["row"] for record in _quarantined(box)]
+    assert [row.get("path_pattern") for row in rows] == ["db/**", None], rows
+    assert "path_pattern" not in rows[1], rows
+
+
+def test_promote_dry_run():
+    """The dry run counts what the real run does."""
+    for here, there, added in (([None], [FOLDER], 1), ([FOLDER], [FOLDER], 0),
+                               ([FOLDER], [None], 0), ([], [FOLDER, "db/**"], 2)):
+        source, target = Box(), Box()
+        for pattern in there:
+            source.add(RULE, pattern)
+        target.add(FIVE[0])
+        for pattern in here:
+            target.add(RULE, pattern)
+        before = len(_live(target))
+        told = target.ok("promote-store", "--from", source.db, "--dry-run")
+        target.ok("promote-store", "--from", source.db)
+        assert len(_live(target)) - before == added, (here, there, _live(target))
+        for name, count in (("would_promote", added),
+                            ("would_dedup", len(there) - added)):
+            found = re.search(name + r"=(\d+)", told)
+            assert int(found.group(1) if found else 0) == count, (here, there, told)
+
+
+def test_patterns_in_a_foreign_store():
+    """Another program can write any value into the column of a store file."""
+    for value, want in (("db\\", "db/**"), ("**", ""), ("/srv/**", ""),
+                        (b"", ""), (b"db/**", "")):
+        source, target = Box(), Box()
+        rule = source.add(RULE)
+        source.sql("UPDATE memory SET path_pattern=?", value)
+        target.add(FIVE[0])
+        target.ok("promote-store", "--from", source.db)
+        dest = source.root / "imported"
+        done = subprocess.run(
+            [sys.executable, str(SCRIPTS_DIR / "import-store.py"),
+             "--source", str(source.db), "--dest-dir", str(dest)],
+            capture_output=True, text=True, encoding="utf-8", env=source.env,
+            cwd=str(source.project), timeout=120)
+        assert done.returncode == 0, (value, done.stdout, done.stderr)
+        for path in (target.db, dest / "store.sqlite"):
+            with contextlib.closing(sqlite3.connect(str(path))) as conn:
+                kept = conn.execute("SELECT path_pattern FROM memory WHERE id=?",
+                                    (rule,)).fetchone()
+            assert kept == (want,), (value, path.parent.name, kept)
 
 
 def test_copies_of_a_store():
@@ -791,6 +939,52 @@ def test_upgrade():
     assert box.pattern(rule) == ""
     box.ok("init")
     assert box.sql(shape) == [("21", 1, 1, 1)]
+
+
+def test_store_before_the_upgrade():
+    """A bounded read opens the store read-only, so it can meet version 20."""
+    box = Box()
+    rule = box.add("0042_add_col.sql needs a review", FOLDER)
+    if _as_version_20(box.db) is None:
+        return
+    answer = json.loads(box.ok(
+        "recall", "--query", "0042_add_col.sql review", "--namespace", NS,
+        "--json", "--max-response-bytes", "4096"))
+    assert rule in json.dumps(answer), answer
+    assert _shown(box, rule) == [0], "what the query finds does not come"
+    assert box.sql("SELECT value FROM meta WHERE key='schema_version'") == [("20",)]
+
+
+def test_upgrade_locks_out_other_writers():
+    from storelib import schema
+    box = Box()
+    box.add(RULE)
+    if _as_version_20(box.db) is None:
+        return
+    rival = []
+
+    class Connection(sqlite3.Connection):
+        def execute(self, sql, *args):
+            if sql.startswith("ALTER TABLE memory"):
+                with contextlib.closing(
+                        sqlite3.connect(str(box.db), timeout=0)) as other:
+                    try:
+                        other.execute("INSERT INTO meta VALUES ('rival', '1')")
+                        other.commit()
+                        rival.append("wrote")
+                    except sqlite3.OperationalError as error:
+                        rival.append(str(error))
+            return super().execute(sql, *args)
+
+    conn = sqlite3.connect(str(box.db), timeout=5, factory=Connection)
+    try:
+        schema._migrate_v21(conn)
+    except sqlite3.OperationalError as error:
+        rival.append("upgrade: %s" % error)
+    finally:
+        conn.close()
+    assert rival == ["database is locked"], rival
+    assert box.sql("SELECT value FROM meta WHERE key='schema_version'") == [("21",)]
 
 
 def test_purge():
