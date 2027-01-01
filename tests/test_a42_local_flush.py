@@ -452,6 +452,21 @@ class DependencyTest(LocalFlushBase):
         self.assertEqual(self._flushed(), {last: ("committed", None)})
         self.assertEqual(self._pending_ids(), [])
 
+    def test_only_a_known_operation_id_stays_in_the_queue(self):
+        parent = self._queue("add", {"type": "fact", "namespace": "user:global",
+                                     "content": "a42 parent"})
+        earlier, unknown = "0123456789abcdef" * 2, "fedcba9876543210" * 2
+        for key in ("id_or_dep", "id"):
+            for target, depends_on, kept in (
+                    (parent, None, True), (earlier, earlier, True),
+                    (unknown, None, False), (unknown, earlier, False)):
+                with self.subTest(key=key, kept=kept, depends_on=depends_on):
+                    self._queue("supersede", {key: target, "reason": target},
+                                depends_on)
+                    args = self.opqueue.pending("local", self.env)[-1]["args"]
+                    self.assertEqual(args[key] == target, kept, args)
+                    self.assertNotIn(target, args["reason"])
+
     def test_an_operation_waits_for_its_dependency(self):
         tag = "a42 depends"
         bad = self._queue("add", {"type": "no-such-type", "content": "x",

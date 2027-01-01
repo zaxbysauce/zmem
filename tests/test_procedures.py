@@ -325,6 +325,26 @@ class ProcedureLifecycleTests(unittest.TestCase):
         self.assertEqual(reply["ids"], ["another-row"])
         self.assertFalse(installed.exists())
 
+    def test_rescan_still_replies_when_the_procedure_check_breaks(self) -> None:
+        # The redaction is committed, so the exit code is not 2.
+        command, env, db, _procedure_id, _installed = self._seed_cli_installed_procedure()
+        self._leak(db, "success-one")
+        script = self.root / "rescan_with_a_broken_check.py"
+        script.write_text(
+            "import sys\n"
+            f"sys.path.insert(0, {str(STORE_SCRIPTS)!r})\n"
+            "from storelib import cli, procedures\n"
+            "def broken(*args, **kwargs):\n"
+            "    raise RuntimeError('broken check')\n"
+            "procedures.reconcile_all_installed_procedures = broken\n"
+            "sys.argv = ['store.py', *sys.argv[1:]]\n"
+            "cli.main()\n", encoding="utf-8")
+        reply, stderr = self._rescan([command[0], str(script)], env, expected_code=6)
+        self.assertEqual(reply["ids"], ["success-one"])
+        self.assertEqual(reply["procedure_retirement_error"],
+                         "procedure_retirement_incomplete")
+        self.assertIn("broken check", stderr)
+
     def test_rescan_names_a_procedure_that_it_could_not_retire(self) -> None:
         command, env, db, _procedure_id, installed = self._seed_cli_installed_procedure()
         self._leak(db, "success-one")

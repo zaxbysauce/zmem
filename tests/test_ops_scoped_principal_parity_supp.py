@@ -457,6 +457,34 @@ class LegacyScopedTargetScopeTest(unittest.TestCase):
                 f"namespace_not_allowed (got {receipt})")
             self._assert_parent_live(target, f"leg b ({kind})")
 
+    def test_legacy_b2_an_op_id_of_an_earlier_batch_obeys_the_scope(self):
+        """(b2) #772: every legacy token has the same ledger scope (""), so an
+        op id can name the op of another token. The memory that it gives must
+        still be inside the namespaces of this token."""
+        for kind, extra in (("update", {"content": "c1s taken over"}),
+                            ("supersede", {"reason": "c1s supersede"}),
+                            ("invalidate", {"reason": "c1s retired"})):
+            for with_dependency in (False, True):
+                with self.subTest(kind=kind, with_dependency=with_dependency):
+                    receipts = {}
+                    for namespace in (FOREIGN_NS, "user:global"):
+                        seed = {"op_id": uuid.uuid4().hex, "op": "add", "args": {
+                            "type": "fact", "namespace": namespace,
+                            "content": f"c1s {kind} {with_dependency} {namespace}"}}
+                        target = self._apply([seed], ops.LegacyPrincipal())[
+                            "receipts"][0]["canonical_id"]
+                        op = {"op_id": uuid.uuid4().hex, "op": kind,
+                              "args": {"id_or_dep": seed["op_id"], **extra}}
+                        if with_dependency:
+                            op["depends_on"] = seed["op_id"]
+                        receipt = self._apply_scoped([op])["receipts"][0]
+                        receipts[namespace] = (receipt["status"], receipt.get("error"))
+                        if namespace == FOREIGN_NS:
+                            self._assert_parent_live(target, f"leg b2 ({kind})")
+                    self.assertEqual(receipts, {
+                        FOREIGN_NS: ("rejected", "namespace_not_allowed"),
+                        "user:global": ("committed", None)})
+
     def test_legacy_c_in_scope_by_id_update_commits(self):
         """(c) GREEN CONTROL: a within-scope by-id update still commits —
         the target gate narrows, it does not block the token's own
