@@ -235,6 +235,81 @@ await check("a withheld version of a cut row is not shown", async () => {
   assert.deepEqual(ids(await ask("withheld-both", 1)), ["p0", "p0-a", "p0-b"]);
 });
 
+await check("an older hub: left-out withheld versions are counted",
+  async () => {
+    setHub("sqlite");
+    const ask = (limit) => recall({ query: "withheld-kept", namespace: "*",
+      limit, global_limit: 0 });
+    const cut = await ask(1);
+    assert.deepEqual(ids(cut), ["p1", "p1-a"]);
+    assert.match(cut.message, /^2 withheld earlier versions were left out/);
+    assert.equal((await ask(2)).message, undefined);
+    // Its own newer row was cut, so the count does not name this version.
+    const named = await recall({ query: "withheld-both", namespace: "*",
+      limit: 1, global_limit: 1 });
+    assert.equal(named.message, undefined);
+  });
+
+await check("the hub applies global_limit when it offers it", async () => {
+  setHub("offers");
+  for (const namespace of [undefined, "*"]) {
+    const out = await recall({ query: "card", namespace, limit: 2,
+      global_limit: 0 });
+    assert.deepEqual(ids(out), ["p0", "p1"]);
+    assert.equal(out.reason, "ok");
+    assert.equal(out.message, undefined);
+    assert.equal(out.global_rows_removed, undefined);
+  }
+  const calls = hubCalls();
+  assert.equal(calls.length, 2, "one search for each question");
+  for (const call of calls) {
+    assert.equal(call.arguments.global_limit, 0);
+    assert.equal(call.arguments.limit, 2, "the hub reads no extra rows");
+  }
+});
+
+await check("a hub that offers it: the client cuts nothing", async () => {
+  setHub("offers");
+  const all = await recall({ query: "crowded", namespace: "*", limit: 4,
+    global_limit: 2 });
+  assert.deepEqual(ids(all), ["g0", "g1", "p0", "p1"]);
+  assert.equal(all.message, undefined);
+  const five = await recall({ query: "many-global", global_limit: 5 });
+  assert.equal(five.count, 6, "no cap of 3 on the client");
+  assert.equal(five.global_limit_applied, undefined);
+  const both = await recall({ query: "withheld-kept", namespace: "*",
+    limit: 1, global_limit: 0 });
+  assert.deepEqual(ids(both), ["p1", "p1-a", "p1-b"]);
+  assert.equal(both.message, undefined);
+  const none = await recall({ query: "nothing", global_limit: 0 });
+  assert.equal(none.reason, "no-match");
+});
+
+await check("no global_limit is sent when the caller sets none", async () => {
+  for (const mode of ["sqlite", "offers"]) {
+    setHub(mode);
+    await recall({ query: "mixed" });
+    await recall({ query: "mixed", namespace: "*" });
+    await recall({ query: "mixed", namespace: "user:global",
+      global_limit: 1 });
+    const calls = hubCalls();
+    assert.equal(calls.length, 3);
+    for (const call of calls) {
+      assert.ok(!("global_limit" in call.arguments), mode);
+      assert.equal(call.arguments.limit, 5);
+    }
+  }
+});
+
+await check("global_limit does not hide why a recall failed", async () => {
+  for (const [mode, reason] of [["postgres", "postgres-recall-unsupported"],
+    ["unreachable", "hub-unreachable"]]) {
+    setHub(mode);
+    const out = await recall({ global_limit: 0 });
+    assert.equal(out.reason, reason);
+  }
+});
+
 await check("a kept row does not name a removed row", async () => {
   setHub("sqlite");
   const out = await recall({ query: "links", global_limit: 0 });
