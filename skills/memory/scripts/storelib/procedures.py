@@ -1115,7 +1115,8 @@ def reconcile_for_memory(conn: sqlite3.Connection, memory_id: str,
     return reconcile_memory_procedures(conn, memory_id, quiet)
 
 
-def reconcile_all_installed_procedures(conn: sqlite3.Connection) -> dict[str, list[str]]:
+def reconcile_all_installed_procedures(conn: sqlite3.Connection,
+                                       quiet: bool = False) -> dict[str, list[str]]:
     """Recheck owned installations after a bulk edit or on operator request."""
     result: dict[str, list[str]] = {"retired": [], "preserved": [], "failed": []}
     if conn.execute(
@@ -1126,6 +1127,6 @@ def reconcile_all_installed_procedures(conn: sqlite3.Connection) -> dict[str, li
     ids = conn.execute(
         "SELECT DISTINCT procedure_id FROM procedure_installation ORDER BY procedure_id"
     ).fetchall()
-    result = _reconcile_each(conn, ids)
+    result = _reconcile_each(conn, ids, quiet)
     result.pop("kept")  # operator output keeps its three keys
     return result

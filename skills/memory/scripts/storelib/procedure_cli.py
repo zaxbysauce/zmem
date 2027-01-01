@@ -110,20 +110,62 @@ def reconcile_after_source_change(conn, memory_id=None, preserved=None):
     """Retire installed procedures; False when that is incomplete. The paths
     of edited copies, which are kept, are added to the list ``preserved``; the
     caller then reports them, and nothing is printed here."""
+    from redaction import mask_namespace
     from storelib import procedures
 
     try:
         result = (
-            procedures.reconcile_all_installed_procedures(conn)
+            procedures.reconcile_all_installed_procedures(
+                conn, quiet=preserved is not None)
             if memory_id is None
             else procedures.reconcile_for_memory(
                 conn, memory_id, quiet=preserved is not None)
         )
     except (procedures.ProcedureError, OSError, sqlite3.Error) as exc:
-        print(f"[zmem] evidence updated; procedure retirement incomplete: {exc}", file=sys.stderr)
+        # The path comes from a title, which can quote a credential (#772).
+        print("[zmem] evidence updated; procedure retirement incomplete: "
+              f"{mask_namespace(str(exc))}", file=sys.stderr)
         return False
     for failure in result["failed"]:
-        print(f"[zmem] evidence updated; procedure retirement incomplete: {failure}", file=sys.stderr)
+        print("[zmem] evidence updated; procedure retirement incomplete: "
+              f"{mask_namespace(str(failure))}", file=sys.stderr)
     if preserved is not None:
         preserved.extend(result["preserved"])
     return not result["failed"]
+
+
+def reconcile_after_rescan(conn) -> "tuple[bool, str | None]":
+    """Reconcile every installed procedure after ``rescan-secrets --apply``, and
+    say on stderr what was not moved out of use (issue #772).
+
+    Returns whether all was done, and the ``procedure_retirement_error`` for the
+    reply. It does not raise: the redaction is committed already, and an error
+    would tell the caller that nothing was changed."""
+    from redaction import mask_namespace
+    from storelib import procedures
+
+    preserved: list = []
+    active: list = []
+    try:
+        retired = reconcile_after_source_change(conn, preserved=preserved)
+        active = procedures.kept_active_skills(conn, {"preserved": preserved})
+    except Exception as exc:  # noqa: BLE001 - see the docstring
+        print("[zmem] evidence updated; procedure retirement incomplete: "
+              f"{mask_namespace(str(exc))}", file=sys.stderr)
+        retired = False
+    if preserved:
+        print("[zmem] rescan-secrets: WARNING - an edited copy of an installed "
+              "procedure was kept and can still hold a secret: "
+              + ", ".join(map(mask_namespace, preserved))
+              + ". Unless it is in a '-retired' directory, it is still active. "
+              "Check it, and delete it if it has a secret", file=sys.stderr)
+    if not retired:
+        print("[zmem] rescan-secrets: the memories were checked, but an "
+              "installed procedure can still be active, and its file can still "
+              "hold a secret. Fix the cause above, then run the same command "
+              "again", file=sys.stderr)
+        return False, "procedure_retirement_incomplete"
+    if active:
+        return True, ("edited skill kept active: "
+                      + ", ".join(map(mask_namespace, active)))
+    return True, None

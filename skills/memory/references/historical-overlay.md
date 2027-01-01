@@ -2817,7 +2817,27 @@ scanned store stays byte-identical. `--apply` redacts each candidate via
 carrying `update_of`) in ONE transaction; any policy refusal or dedup fold
 rolls the whole batch back (exit 2, store untouched). The tombstoned
 predecessor keeps its plaintext (FTS-indexed, `--as-of` reachable) — run
-`purge` (below) on the reported ids for durable removal. A stored row whose source_ref carries a case-variant `KNOWLEDGE:` prefix (`KNOWLEDGE:`/`Knowledge:`, mirrored by the write-path guards since the prefix-agreement fix) is quarantined as a pointer with no live redacted successor — the tombstoned predecessor keeps its plaintext, so `purge` on the reported ids is the durable-removal step for that shape too.
+`purge` (below) on the reported ids for durable removal.
+
+After the commit, `--apply` checks every installed procedure (issue #772). A
+procedure is a skill that was built on memories. When one of its memories was
+redacted, withdrawn or got new tags, the skill is moved out of use. Its text is
+NOT deleted: it stays in `<skills dir>-retired/`, and in the `procedure` table of
+the store. Delete the moved folder yourself if it has the secret. The
+reply has the extra field `procedure_retirement_error` when something is open:
+
+- `procedure_retirement_incomplete`, with exit **6**: the redaction is
+  committed, but a procedure could not be moved and can still be active. stderr
+  names it. Fix the cause and run the same command again. It checks every
+  installed procedure again, also when no row needs a redaction.
+- `edited skill kept active: <names>`, with exit 0: a user changed these copies,
+  so they stay. stderr gives their paths. Check them yourself.
+
+Exit **2** means that nothing was changed. `--dry-run` does not check
+procedures. Neither mode scans the text of a procedure for secrets: it is
+screened only when the procedure is created, with the rules of that time.
+
+A stored row whose source_ref carries a case-variant `KNOWLEDGE:` prefix (`KNOWLEDGE:`/`Knowledge:`, mirrored by the write-path guards since the prefix-agreement fix) is quarantined as a pointer with no live redacted successor — the tombstoned predecessor keeps its plaintext, so `purge` on the reported ids is the durable-removal step for that shape too.
 
 ### embedding-health — print embedding lane health as JSON (issue #131)
 ```

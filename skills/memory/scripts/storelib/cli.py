@@ -6969,6 +6969,14 @@ def main(*, lean: bool = False):
                 # embeds).
                 assert_embedding_compatible(scan_conn)
             result = rescan_secrets(scan_conn, apply=args.apply)
+            retired = True
+            if args.apply:
+                # Every installed procedure, not only those of the rows above:
+                # a second run changes no row, and a procedure that failed in
+                # the first one can still be active (issue #772).
+                retired, problem = procedure_cli.reconcile_after_rescan(scan_conn)
+                if problem:
+                    result["procedure_retirement_error"] = problem
             # Exactly one compact JSON line, LF-terminated at the byte level:
             # a Windows text-mode print() would translate the newline to
             # CRLF and break the byte contract (issue #181 AC1).
@@ -6976,7 +6984,9 @@ def main(*, lean: bool = False):
                 (json.dumps(result, sort_keys=True,
                             separators=(",", ":")) + "\n").encode("utf-8"))
             sys.stdout.buffer.flush()
-            sys.exit(0)
+            # As for purge, 6 says that the change is committed, but the
+            # clean-up is not complete. 2 says that nothing was changed.
+            sys.exit(0 if retired else 6)
         except Exception as exc:
             print(f"[zmem] rescan-secrets: {exc}", file=sys.stderr)
             sys.exit(2)
