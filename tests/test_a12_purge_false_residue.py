@@ -655,7 +655,13 @@ def test_backup_that_another_process_deletes():
                         step, leftover, output)
                 assert not gone.exists(), (step, leftover)
                 assert not holds(other, "zebraquux"), (step, leftover)
-                if not leftover:  # it was deleted: the next run passes
+                if not leftover:  # it was deleted
+                    # "partial" stays: a record in another backup can be a
+                    # copy. The way out is to delete the backups it names.
+                    again = box.purge(target, extra=_backups(box))
+                    assert again.returncode == 6, (step, again.stderr)
+                    assert "NOT verified" in again.stderr, (step, again.stderr)
+                    other.unlink()
                     again = box.purge(target, extra=_backups(box))
                     assert again.returncode == 0, (step, again.stderr)
 
