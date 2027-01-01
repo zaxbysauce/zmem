@@ -359,7 +359,8 @@ def _journal_record(journal: KnowledgeJournal | None, *, target_id: str,
 
 def _journal_mark(journal: KnowledgeJournal | None, *, target_id: str,
                   logical_key: str, state: str,
-                  namespace: str = "", digest: str | None = None) -> None:
+                  namespace: str = "", digest: str | None = None,
+                  ended_ok: bool = False) -> bool:
     """Advance the journal; only a CHECKED reconciliation may absorb a
     refusal: the recorded state is identical, or it is strictly further
     along THIS attempt's monotone chain (a retry re-marking doc_verified
@@ -367,9 +368,14 @@ def _journal_mark(journal: KnowledgeJournal | None, *, target_id: str,
     else — corrupt file, busy lock, quarantined entry, a state not on the
     forward path — is re-raised as :class:`WorkflowError` — a journal
     failure is never swallowed, so a capture can never report completed
-    against a journal that did not record it."""
+    against a journal that did not record it.
+
+    ``ended_ok`` is for a pointer op that is already in the queue or at the
+    hub: when another command ended the entry of ``digest`` meanwhile (it is
+    quarantined, or the latest entry is for another text), nothing is marked
+    and the answer is False."""
     if journal is None:
-        return
+        return True
     try:
         journal.mark(target_id=target_id, logical_key=logical_key,
                      state=state, namespace=namespace, digest=digest)
@@ -381,13 +387,17 @@ def _journal_mark(journal: KnowledgeJournal | None, *, target_id: str,
                          and entry.state in _STATE_RANK
                          and _STATE_RANK[entry.state]
                          > _STATE_RANK[state]))):
-            return  # identical or already-further-along the same attempt
+            return True  # identical or further along the same attempt
+        if ended_ok and entry is not None and (
+                entry.digest != digest or entry.state == "quarantined"):
+            return False
         raise WorkflowError(
             "journal refused the %r transition for knowledge:%s:%s "
             "(namespace %r, latest state %r); the publication state is "
             "NOT recorded — resolve the journal before retrying" %
             (state, target_id, logical_key, namespace,
              entry.state if entry is not None else "unknown")) from exc
+    return True
 
 
 def _journal_quarantine(journal: KnowledgeJournal | None, *, target_id: str,
@@ -412,7 +422,8 @@ def _journal_quarantine(journal: KnowledgeJournal | None, *, target_id: str,
     if entry.digest != digest or entry.state in TERMINAL_STATES:
         return entry.state
     _journal_mark(journal, target_id=target_id, logical_key=logical_key,
-                  state="quarantined", namespace=namespace, digest=digest)
+                  state="quarantined", namespace=namespace, digest=digest,
+                  ended_ok=True)
     return "quarantined"
 
 
@@ -1084,7 +1095,7 @@ def capture(*, target_id: str, logical_key: str, text: str,
     })
     _journal_mark(tracked_journal, target_id=target_id,
                   logical_key=logical_key, state="pointer_queued",
-                  namespace=namespace)
+                  namespace=namespace, digest=document.digest, ended_ok=True)
     delivery.set_intent(ref=ref, namespace=namespace, fields={
         "target": target_id, "key": logical_key, "namespace": namespace,
         "digest": document.digest, "locator": document.locator,
@@ -1140,7 +1151,8 @@ def capture(*, target_id: str, logical_key: str, text: str,
     if pointer_status == "applied":
         _journal_mark(tracked_journal, target_id=target_id,
                       logical_key=logical_key, state="applied",
-                      namespace=namespace)
+                      namespace=namespace, digest=document.digest,
+                      ended_ok=True)
         receipt = delivery.receipts().get(queued["op_id"]) or {}
         prior_row = (delivery.get_intent(ref, namespace=namespace)
                      or {}).get("row_id")
@@ -1200,7 +1212,9 @@ def capture(*, target_id: str, logical_key: str, text: str,
             **({"reconciled_after_rejection": True}
                if reconciled_row is not None else {}),
         },
-        "journal_state": entry.state if entry is not None else None,
+        # None also when the latest entry is for the text of another capture.
+        "journal_state": (entry.state if entry is not None
+                          and entry.digest == document.digest else None),
         "journal_tracked": tracked_journal is not None,
     })
     return envelope
@@ -2428,13 +2442,16 @@ def flush(*, journal=None, delivery=None, http=None,
         if jentry is not None and jentry.digest == digest:
             if jentry.state == "doc_pending":
                 _journal_mark(journal, target_id=target, logical_key=key,
-                              state="doc_verified", namespace=entry_ns)
+                              state="doc_verified", namespace=entry_ns,
+                              digest=digest, ended_ok=True)
             if jentry.state in ("doc_pending", "doc_verified"):
                 _journal_mark(journal, target_id=target, logical_key=key,
-                              state="pointer_queued", namespace=entry_ns)
-            _journal_mark(journal, target_id=target, logical_key=key,
-                          state="applied", namespace=entry_ns)
-            reconciled.append(str(view["op_id"]))
+                              state="pointer_queued", namespace=entry_ns,
+                              digest=digest, ended_ok=True)
+            if _journal_mark(journal, target_id=target, logical_key=key,
+                             state="applied", namespace=entry_ns,
+                             digest=digest, ended_ok=True):
+                reconciled.append(str(view["op_id"]))
         ref = _ref_for(target, key)
         if _attempt_is_current(ref, entry_ns, digest,
                                str(view["op_id"])):
@@ -2737,10 +2754,11 @@ def flush(*, journal=None, delivery=None, http=None,
             if retry_entry is not None and str(
                     receipt.get("status", "")) in ("committed", "duplicate"):
                 if retry_entry.state != "applied":
-                    journal.mark(target_id=retry_entry.target_id,
-                                 logical_key=retry_entry.logical_key,
-                                 state="applied",
-                                 namespace=retry_entry.namespace)
+                    _journal_mark(journal, target_id=retry_entry.target_id,
+                                  logical_key=retry_entry.logical_key,
+                                  state="applied",
+                                  namespace=retry_entry.namespace,
+                                  digest=retry_entry.digest, ended_ok=True)
                 # FB-017 rework (stage B objection): the committed receipt
                 # is authoritative for the retry's STAKE too — settle the
                 # matching cas_stale intent (state ``applied``, row_id
