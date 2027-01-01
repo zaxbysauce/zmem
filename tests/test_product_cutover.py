@@ -801,6 +801,37 @@ def test_every_postgres_column_is_read_or_named():
     assert missed == named, sorted(missed ^ named)
 
 
+def test_more_rows_than_the_limit_block():
+    """A table that is larger than the limit is never compared in part."""
+    from storelib import cutover
+
+    limit, driver = 60, {}
+    exec(STAND_IN, driver)
+
+    def _receipts(count):
+        side = _pg(receipts=[[f"r{number}", 0, "s"] for number in range(count)])
+        session = driver["_Connection"](side)
+        return mock.patch.dict(sys.modules, psycopg=SimpleNamespace(
+            connect=lambda **_: session))
+
+    def _blocked(endpoint):
+        try:
+            cutover._state(endpoint, "candidate_incomplete")
+        except cutover._Blocked as exc:
+            return str(exc)
+        return None
+
+    with _case() as case, mock.patch.object(cutover, "MAX_RECORDS", limit):
+        # The server must send one row more than the limit, or nobody sees it.
+        assert cutover._pg_table("memory", [["id", False, True]]).endswith(
+            f" LIMIT {limit + 1}")
+        for count, expected in ((limit, None), (limit + 1, "too_many_records")):
+            store = case.store(f"rows-{count}", count)
+            assert _blocked(("sqlite", store)) == expected, count
+            with _receipts(count):
+                assert _blocked(("postgresql", "any")) == expected, count
+
+
 def test_ids_that_cannot_be_told_apart():
     shown = "sha256:" + hashlib.sha256(PRIVATE.encode()).hexdigest()[:32]
     with _case() as case:
