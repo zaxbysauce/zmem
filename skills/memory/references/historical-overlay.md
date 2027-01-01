@@ -2938,7 +2938,9 @@ What one purge does:
     Residue removes the word. A file that fails its integrity check gets none.
     For the live store, residue in the ledgers removes it too, and so does a
     search or a word list that failed. If the store takes no write for that,
-    the backups are not scrubbed (exit 5 or 6): the next run needs their text.
+    the backups are not scrubbed (exit 5 or 6). An old word can then still be
+    there: do not trust it. The next run needs the text of the backups, so keep
+    them and use the same `--scrub-backups` directory.
   - A backup with residue or a warning that never listed the id gets an entry
     (with `quoted` for a warning). A clean backup without the row is not
     changed.
@@ -2949,10 +2951,20 @@ What one purge does:
 
   A retry that has no text trusts `verified` or `quoted` (and repeats the
   shared-word WARNING). It does not cover a text that came back after that
-  search. A scrub normally gives the entry in a backup a later time than the
-  live entry has. A record that is not later can be a copy from the store, so the backup
+  search. A scrub gives the entry in a backup a later time than the live entry
+  has. A record that is not later can be a copy from the store, so the backup
   gets a "not searched" WARNING for that id (exit 0): it can hold a text that
   came back. Check that backup, or delete it.
+
+  Limit: a copied record can also be later than the live entry. Then there is
+  no WARNING, and the backup can still hold the text. This can occur when:
+  - a restore brought back a store with an older entry. The restore saves the
+    store of that time, with the later entry, as `prerestore-*`;
+  - a second store uses the same backup directory;
+  - the clock of the computer went back.
+
+  In these cases, check the backups yourself, or delete them.
+
   While the live entry says `partial`, no backup record is trusted. A
   backup without the row is then, as one that lists the id without a word,
   compacted and reported NOT verified (exit **6**). If the live entry has a
