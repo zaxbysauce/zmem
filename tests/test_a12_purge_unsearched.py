@@ -396,5 +396,42 @@ def test_a_backup_value_that_differs_from_the_deleted_row_is_searched():
         assert "store.sqlite still holds" in result.stderr, result.stderr
 
 
+def test_a_failed_word_list_withdraws_the_live_record():
+    """The whole texts are searched and are clean: no record of that."""
+    with purge_store() as box:
+        target = box.add(TARGET)
+        box.backup("store-1.sqlite")
+        _clean(box.purge(target))
+        first = box.purge_with_fault(
+            "real = purge._needles\n"
+            "def fail(conn, applied):\n"
+            "    if applied['chain'] and isinstance(applied['chain'][0], int):\n"
+            "        raise RuntimeError('no word list')\n"
+            "    return real(conn, applied)\n"
+            "purge._needles = fail", target, options=", scrub_backups=True")
+        assert first.returncode == 6, (first.returncode, first.stderr)
+        assert "only whole texts" in first.stderr, first.stderr
+        report = json.loads(box.purge(target, extra=["--json"]).stdout)
+        assert report["retry_ids_without_record"] == [target], report
+
+
+def test_a_not_verified_backup_keeps_partial_for_its_ids_only():
+    with purge_store() as box:
+        empty = box.add("a row that loses its text")
+        box.sql("UPDATE memory SET content='', content_norm='' WHERE id=?",
+                (empty,))
+        target = box.add(TARGET)
+        snapshot = box.backup("store-1.sqlite")
+        box.sql("DELETE FROM memory WHERE id=?", (empty,), path=snapshot)
+        box.sql("INSERT INTO purged_id (id, purged_at) VALUES (?, "
+                "'2026-01-01T00:00:00Z memory 0123456789abcdef')", (empty,),
+                path=snapshot)
+        _unproven(box.purge(empty, target, extra=_scrub(box)),
+                  "store-1.sqlite")
+        stamps = dict(box.sql("SELECT id, purged_at FROM purged_id"))
+        assert " partial" in stamps[empty], stamps
+        assert " partial" not in stamps[target], stamps
+
+
 if __name__ == "__main__":
     sys.exit(run_checks(dict(globals())))
