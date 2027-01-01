@@ -248,6 +248,8 @@ KNOWN_SUBCMDS = [
     "classify-state",
     # Issue #727: the read-only review of one writer's tagged memories.
     "writes-by-tag",
+    # Issue #631: the read-only cutover preview and restore comparison.
+    "cutover",
 ]
 
 # Subcommands whose argparse parser exposes ONLY the universal -h/--help
@@ -625,7 +627,8 @@ class CharacterizationTests(unittest.TestCase):
         # 2026-11-10).
         # 59 -> 60: the renew command joined (issue #721).
         # 60 -> 61: the read-only writes-by-tag command joined (issue #727).
-        self.assertEqual(len(KNOWN_SUBCMDS), 61)
+        # 61 -> 62: the read-only cutover command joined (issue #631).
+        self.assertEqual(len(KNOWN_SUBCMDS), 62)
         for banned in ("explain", "why-not", "unfold"):
             self.assertNotIn(banned, KNOWN_SUBCMDS)
 
@@ -647,7 +650,8 @@ class CharacterizationTests(unittest.TestCase):
         # 58 -> 59: the reconcile-entity-aliases command joined (issue #358).
         # 59 -> 60: the renew command joined (issue #721).
         # 60 -> 61: the read-only writes-by-tag command joined (issue #727).
-        self.assertEqual(len(KNOWN_SUBCMDS), 61)
+        # 61 -> 62: the read-only cutover command joined (issue #631).
+        self.assertEqual(len(KNOWN_SUBCMDS), 62)
 
     def test_embedding_health_help_surface(self):
         """Issue #131: `embedding-health` joined the CLI surface with a

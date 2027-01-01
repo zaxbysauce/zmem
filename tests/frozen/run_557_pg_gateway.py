@@ -11,13 +11,14 @@ import runpy
 import secrets
 import socket
 import sqlite3
+import subprocess
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AsyncExitStack, asynccontextmanager, closing
 from datetime import datetime, timezone
 from pathlib import Path
-from time import perf_counter
+from time import perf_counter, sleep
 from unittest.mock import AsyncMock, patch
 from uuid import UUID
 
@@ -302,6 +303,139 @@ async def sample_concurrent_writers(connection, instance, metadata, collect_samp
     print(json.dumps({"passive_samples_overlapping_writes": overlapping, "writers": len(results),
                       "committed_writes": len(receipts)}), flush=True)
     return receipts
+
+
+def check_cutover(owner, fixture, database):
+    """Issue #631: the real command reads this authority and a copy of it."""
+    scratch = Path(fixture["scratch"])
+    secret = secrets.token_urlsafe(32)
+    owner.execute(sql.SQL("CREATE ROLE zmem_cutover_reader LOGIN NOSUPERUSER PASSWORD {}").format(
+        sql.Literal(secret)))
+    owner.execute("GRANT pg_read_all_data TO zmem_cutover_reader")
+    owner.execute("UPDATE zmem_passive.reservation SET expires_at = now() WHERE expires_at > now()")
+    owner.execute(
+        "INSERT INTO zmem_passive.write_quarantine "
+        "SELECT principal_id, operation_id, authority_instance, %s::text, "
+        "'unredactable_secret', '{}'::jsonb "
+        "FROM zmem_passive.write_receipt WHERE operation_id <> %s LIMIT 1 ON CONFLICT DO NOTHING",
+        (NAMESPACE, UUID(int=1)))
+    owner.execute(
+        "INSERT INTO zmem_passive.session_scope "
+        "(principal_id, harness, session_id, authority_instance, ended_at, last_seen_at) "
+        "SELECT %s::text, 'codex', 'cutover-ended', instance_id, now(), now() "
+        "FROM zmem_passive.authority", (PRINCIPAL,))
+    # The command reads the tables and columns from the catalog. Compare them
+    # with the standard view, so that none is left out.
+    from storelib import cutover as product
+
+    listed = owner.execute(product._PG_SHAPE).fetchone()[0]["columns"]
+    assert {(table, column[0]) for table, columns in listed.items() for column in columns} == set(
+        owner.execute("SELECT table_name::text, column_name::text FROM information_schema.columns "
+                      "WHERE table_schema = 'zmem_passive'").fetchall())
+    services = scratch / "cutover-services.conf"
+    services.write_text("".join(
+        f"[{name}]\nhost=127.0.0.1\nport={fixture['port']}\ndbname={dbname}\n"
+        f"user=zmem_cutover_reader\npassword={secret}\nsslrootcert={fixture['ca']}\n"
+        for name, dbname in (("source", database), ("copy", "zmem_cutover_copy"))
+    ), encoding="utf-8")
+    services.chmod(0o600)
+    manifest = scratch / "cutover-manifest.json"
+    environment = {**os.environ, "PGSERVICEFILE": str(services),
+                   "ZMEM_MCP_POSTGRES_PASSIVE_CONNINFO": "service=source",
+                   "ZMEM_MCP_POSTGRES_WRITER_CONNINFO": "service=source"}
+
+    def cutover(*argv):
+        done = subprocess.run(
+            [sys.executable, str(ROOT / "skills/memory/scripts/store.py"), "cutover", *argv],
+            env=environment, capture_output=True, text=True, encoding="utf-8", timeout=120)
+        assert done.returncode in (0, 1), (done.returncode, done.stderr)
+        assert secret not in done.stdout + done.stderr
+        report = json.loads(done.stdout)
+        return report, {item["condition"] for item in report["decision"]["blocking"]}
+
+    records = owner.execute("SELECT count(*) FROM zmem_passive.memory").fetchone()[0]
+    sleep(1.1)  # the cut has whole seconds and must be after the last write
+    cut = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    plan, blocked = cutover("plan", "--source", "pg-service:source", "--manifest-out", str(manifest))
+    assert blocked == set() and plan["manifest_written"] is True, plan
+    assert plan["source"]["records"] == records > 1, plan
+    assert all(step["state"] in ("found", "manual") for step in plan["steps"]
+               if not step["optional"]), plan["steps"]
+
+    def compare(name):
+        return cutover("compare", "--manifest", str(manifest),
+                       "--candidate", f"pg-service:{name}", "--cut", cut)
+
+    assert compare("source")[1] == {"candidate_is_the_source"}
+    container = os.environ.get("ZMEM557_PG_CI_CONTAINER")
+    owner.execute(sql.SQL("CREATE DATABASE zmem_cutover_copy TEMPLATE {}").format(
+        sql.Identifier("template1" if container else database)))
+    try:
+        if container:  # a real dump and restore, with the tools of the server
+            subprocess.run(
+                ["docker", "exec", container, "bash", "-o", "pipefail", "-c",
+                 'pg_dump -U "$1" -Fc -n zmem_passive "$2" | '
+                 'pg_restore -U "$1" --exit-on-error -d zmem_cutover_copy',
+                 "restore", owner.info.user, database], check=True, timeout=120)
+            print("PASS_POSTGRES_CUTOVER_DUMP_AND_RESTORE", flush=True)
+        report, blocked = compare("copy")
+        assert blocked == set() and report["candidate"]["records"] == records, report
+        with connect_postgres(
+            host="127.0.0.1", port=fixture["port"], dbname="zmem_cutover_copy", user=owner.info.user,
+            password=owner.info.password, sslmode="verify-full", sslrootcert=fixture["ca"],
+            autocommit=True,
+        ) as copy:
+            pair = [row[0] for row in copy.execute(
+                "SELECT min(id::text) FROM zmem_passive.memory GROUP BY content "
+                "ORDER BY min(projection->>'ingestion_ts'), 1 LIMIT 2")]
+            copy.execute("UPDATE zmem_passive.memory m SET content = o.content FROM zmem_passive.memory o "
+                         "WHERE m.id = ANY(%s::uuid[]) AND o.id = ANY(%s::uuid[]) AND m.id <> o.id", (pair, pair))
+            copy.execute("DELETE FROM zmem_passive.write_receipt WHERE principal_id = %s AND operation_id = %s",
+                         (PRINCIPAL, UUID(int=1)))
+            copy.execute("REVOKE EXECUTE ON FUNCTION zmem_passive.set_grant_v1(text, text[], boolean) "
+                         "FROM zmem_passive_grant_admin")
+            # What an incomplete pg_restore can lose without a change of a total.
+            for lost in (
+                "DELETE FROM zmem_passive.write_quarantine WHERE ctid IN "
+                "(SELECT ctid FROM zmem_passive.write_quarantine LIMIT 1)",
+                "UPDATE zmem_passive.write_receipt SET add_response = NULL, add_namespace = NULL "
+                "WHERE ctid IN (SELECT ctid FROM zmem_passive.write_receipt "
+                "WHERE add_response IS NOT NULL LIMIT 1)",
+                # Without this fence an ended session ID could be used again.
+                "DELETE FROM zmem_passive.session_scope WHERE session_id = 'cutover-ended'",
+                "SELECT nextval('zmem_passive.memory_add_order_seq')",
+            ):
+                assert copy.execute(lost).rowcount == 1, lost
+            copy.execute("ALTER TABLE zmem_passive.memory DROP CONSTRAINT add_embedding_pair")
+            copy.execute("DROP INDEX zmem_passive.memory_add_scope")
+            # The hub refuses to start when PUBLIC can use one more routine.
+            copy.execute("GRANT EXECUTE ON FUNCTION zmem_passive.maintenance_quarantine_v1(integer) TO PUBLIC")
+        report, blocked = compare("copy")
+        assert blocked == {"unexpected_differences", "capabilities_differ"}, report
+        unexpected = report["unexpected"]
+        assert report["candidate"]["records"] == records
+        assert unexpected["identity"]["ids"] == sorted(pair), unexpected
+        # The content change also advances the revision of both records.
+        assert unexpected["credits"]["ids"] == sorted(pair), unexpected
+        assert unexpected["pending_work"]["tables"] == {"write_receipt": 2}, unexpected
+        assert unexpected["other_records"]["tables"] == {
+            "memory_add_order_seq": 1, "session_scope": 1, "write_quarantine": 1}, unexpected
+        assert unexpected["capabilities"]["names"] == [
+            "constraint:memory.add_embedding_pair", "index:memory_add_scope",
+            "routine:maintenance_quarantine_v1", "routine:set_grant_v1"], unexpected
+        assert not any(unexpected[kind]["total"] for kind in ("missing", "extra", "lineage"))
+        # A policy that hides rows from this login must not look like a complete read.
+        with connect_postgres(
+            host="127.0.0.1", port=fixture["port"], dbname="zmem_cutover_copy", user=owner.info.user,
+            password=owner.info.password, sslmode="verify-full", sslrootcert=fixture["ca"],
+            autocommit=True,
+        ) as copy:
+            copy.execute("ALTER TABLE zmem_passive.memory_link ENABLE ROW LEVEL SECURITY")
+        report, blocked = compare("copy")
+        assert blocked == {"candidate_incomplete"} and report["unexpected"] is None, report
+    finally:
+        owner.execute("DROP DATABASE IF EXISTS zmem_cutover_copy WITH (FORCE)")
+    print("PASS_POSTGRES_CUTOVER_PREVIEW_AND_COMPARE", flush=True)
 
 
 def run(owner, fixture):
@@ -938,4 +1072,5 @@ def run(owner, fixture):
             writer.close()
     finally:
         reader.close()
+    check_cutover(owner, fixture, database)
     print("PASS_POSTGRES_MCP_HTTP_GATEWAY", flush=True)
