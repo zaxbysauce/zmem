@@ -18,6 +18,7 @@ recall may still record that a memory was surfaced (`surfaced_count` and
 <interpreter> <store.py> recall --query "recent deployment decision" --as-of 2026-12-02T12:00:00Z --min-confidence 0.7
 <interpreter> <store.py> recall --query "shared convention" --include-global --global-limit 3
 <interpreter> <store.py> recall --query "deployment decision" --json --diagnostics --max-response-bytes 8192
+<interpreter> <store.py> recall --query "landing train timeout" --json --expand
 ```
 
 `--explain` and `--target` belong to `store.py recall`; `--as-of`,
@@ -35,7 +36,7 @@ scope takes precedence over successful scopes in the summary. The existing
 `--explain --json` debugger also includes the lane summary.
 
 Rows report `support.kind` as `direct`, `prior_only`, `linked_context`, or
-`unmeasured`. These annotations describe retrieval evidence. The
+`unmeasured`. With `--expand`, a row can also have `reviewed_term`. These annotations describe retrieval evidence. The
 `provenance` object separates a recorded source reference from observed source
 availability. An unchecked reference has `unknown` availability. It also reports
 live file integrity where observed, linked evidence limitations, and a next step.
@@ -47,6 +48,37 @@ live source availability as unknown.
 Preview diagnostics count toward the response budget. An IDs-only preview
 keeps the lane summary and its usual narrow rows. The remote CLI and a
 PostgreSQL-only Hermes server do not expose these diagnostics.
+
+### Reviewed terms and one bridge (`--expand`)
+
+`recall --json --expand` is an opt-in for a question that uses other words than
+the memory. It implies `--diagnostics`. Without it, recall does not change.
+Automatic injection, the hub and the remote CLI do not have it. It does not
+combine with `--for-injection`, `--explain`, `--as-of` or
+`--unscoped-global-limit`.
+
+Reviewed terms are the aliases of one entity. An ordinary write gives an entity
+one alias. Join two names of the same kind with `entity-list`, then
+`entity-merge --from <entity-id> --to <entity-id> --confirm`. A merge has no
+undo. Recall uses the aliases only if a live memory of the searched namespaces
+names the entity. It learns nothing from queries.
+
+- At most two rows that hold a reviewed term move up or join the answer. If the
+  query has an identifier such as `RFC-418`, the row must hold it too. The
+  answer does not get longer. A row moves down, and can leave the answer, only
+  if it holds no identifier of the query and fewer of its words. That includes
+  a row that only the vector search found.
+- If no row holds some word of the query, at most one linked memory that holds
+  it joins the answer. It takes one of the `--link-budget` rows. It must be live,
+  valid, in the namespace of its parent, and not contradicted.
+
+`diagnostics.expansion` reports `terms`, `recovered`, `original_ranks` (the rank
+without `--expand`, or null), `not_shown`, `added_tokens` and `bridge`. Bridge
+`status` is `not_needed`, `added` with the stored `edge`, or `incomplete` with a
+`reason`: `row_budget`, `deadline`, `no_eligible_bridge`, `not_in_response` or
+`search_failed`. `incomplete` means that the answer does not cover
+`missing_terms`. The report counts toward the response budget. A new step does
+not start after 0.5 seconds of extra work.
 
 ## Automatic capture backlog
 

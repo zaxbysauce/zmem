@@ -4157,6 +4157,7 @@ def _bounded_preview_page(conn, args, *, scopes=None, hybrid=None,
     from storelib.recall_reuse import config_fingerprint
 
     diagnostics = getattr(args, "diagnostics", False)
+    expand = getattr(args, "expand", False)
     options = response_budget.BudgetOptions(
         limit=args.limit,
         max_total_rows=args.max_total_rows if args.max_total_rows is not None else 100,
@@ -4215,6 +4216,8 @@ def _bounded_preview_page(conn, args, *, scopes=None, hybrid=None,
         }
         if diagnostics:
             scoped_arguments["diagnostics"] = True
+        if expand:
+            scoped_arguments["expand"] = True
         unscoped_global_limit = getattr(args, "unscoped_global_limit", None)
         if unscoped_global_limit is not None:
             scoped_arguments["unscoped_global_limit"] = unscoped_global_limit
@@ -4264,6 +4267,7 @@ def _bounded_preview_page(conn, args, *, scopes=None, hybrid=None,
                 recall_memory(
                     conn, query=args.query, namespace=args.namespace, scopes=scopes,
                     **({"diagnostics": True} if diagnostics else {}),
+                    **({"expand_rows": args.limit} if expand else {}),
                     _authorized_namespaces=(
                         frozenset(args.authorized_namespace)
                         if args.authorized_namespace else None),
@@ -4335,6 +4339,12 @@ def _bounded_preview_page(conn, args, *, scopes=None, hybrid=None,
             raise response_budget.BudgetError("unavailable", action="retry") from None
         if (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino):
             raise response_budget.BudgetError("stale_cursor", action="restart")
+        if expand:
+            from storelib.query_expansion import settle
+            result["diagnostics"] = {
+                **result["diagnostics"],
+                "expansion": settle(result["diagnostics"]["expansion"],
+                                    result["results"], window=args.limit)}
         return result
     finally:
         conn.rollback()
@@ -4538,6 +4548,9 @@ def _build_parser(only: str | None = None):
     p_recall.add_argument("--json", action="store_true")
     p_recall.add_argument("--diagnostics", action="store_true",
                           help="include retrieval and evidence diagnostics in JSON")
+    p_recall.add_argument("--expand", action="store_true",
+                          help="also search reviewed entity aliases and add at most one "
+                               "cited linked memory; implies --diagnostics")
     p_recall.add_argument("--hybrid", action="store_true",
                           help="explicit hybrid BM25+vector recall (alias; hybrid is the "
                                "default when embeddings are available — use --no-hybrid to "
@@ -6853,6 +6866,12 @@ def main(*, lean: bool = False):
                     ]
 
     args = ap.parse_args(parse_argv)
+    if args.cmd == "recall" and args.expand:
+        if (not args.json or args.for_injection or args.explain or args.as_of
+                or args.unscoped_global_limit is not None):
+            p_recall.error("--expand requires --json and no --for-injection, --explain, "
+                           "--as-of or --unscoped-global-limit")
+        args.diagnostics = True
     if args.cmd == "recall" and args.diagnostics:
         if not args.json:
             p_recall.error("--diagnostics requires --json")
@@ -9414,6 +9433,7 @@ def main(*, lean: bool = False):
                 _read_cli_or_report_value_error(
                     recall_memory, conn, query=args.query, namespace=args.namespace,
                     **({"diagnostics": True} if args.diagnostics else {}),
+                    **({"expand_rows": args.limit} if args.expand else {}),
                     scopes=scoped_cli_scopes,
                     _authorized_namespaces=(
                         frozenset(args.authorized_namespace)

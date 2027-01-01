@@ -188,7 +188,7 @@ class MemorySkillContractTests(unittest.TestCase):
             "store.py recall": {
                 "--query", "--explain", "--target", "--as-of",
                 "--min-confidence", "--include-global", "--global-limit",
-                "--diagnostics", "--max-response-bytes",
+                "--diagnostics", "--max-response-bytes", "--expand",
             },
             "store.py add": {
                 "--namespace", "--type", "--content", "--capture-mode",
