@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import atexit
 import contextlib
+import io
 import json
 import os
 import re
@@ -439,6 +440,32 @@ def test_missing_index():
     rule = box.add(RULE, FOLDER)
     box.sql("DROP INDEX idx_memory_path_pattern")
     assert _shown(box, rule) == [0]
+
+
+def test_failed_lookup():
+    """A failure leaves one line of trace; an older store is no failure. The
+    ordinary row arrives each time."""
+    from storelib import inject, path_pattern
+    box = Box()
+    rule = box.add(RULE, FOLDER)
+    plain = box.add("The 0042_add_col.sql file needs a second review")
+
+    def edit(times=1):
+        with contextlib.redirect_stderr(io.StringIO()) as trace, \
+                mock.patch.object(inject, "_PATH_PATTERN_WARNED", False, create=True):
+            shown = [_shown(box, rule, plain) for _ in range(times)]
+        return shown, trace.getvalue()
+
+    assert edit() == ([[0, 1]], "")
+    for error in (RuntimeError("bug at " + EDITED),
+                  sqlite3.OperationalError("no such column: other")):
+        with mock.patch.object(path_pattern, "matches", side_effect=error):
+            shown, trace = edit(times=2)
+        assert shown == [[1], [1]], shown
+        assert trace.count("path pattern lookup failed") == 1, trace
+        assert type(error).__name__ in trace and EDITED not in trace, trace
+    if _as_version_20(box.db):
+        assert edit() == ([[1]], "")
 
 
 PAST, FUTURE = "2020-01-01T00:00:00Z", "2999-01-01T00:00:00Z"

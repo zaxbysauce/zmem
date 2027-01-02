@@ -198,6 +198,8 @@ _MARKER_UNSAFE_CHARS = " \t\r\n]<>"
 # review F-03: the degraded mode must not be indistinguishable from
 # feature-off). Module-level so the nested selector can `global` it.
 _CONTESTED_RELEASE_WARNED = False
+# The same, for the path pattern lookup (issue #738).
+_PATH_PATTERN_WARNED = False
 
 
 def contested_marker(row: dict[str, Any]) -> str:
@@ -2342,6 +2344,8 @@ def _path_pattern_rows(conn, recall_module, namespace, file_path, exclude_ids,
     """
     from storelib import obligations, path_pattern
 
+    if not path_pattern.has_column(conn):
+        return []
     names = list(recall_module._expand_namespace_aliases(conn, namespace) or [])
     if with_global:
         names.append(recall_module.GLOBAL_NAMESPACE)
@@ -2835,8 +2839,22 @@ def select_and_budget_for_injection(
                     conn, recall_module, namespace, file_path,
                     set(exclusions) | set(delivered_ids) | set(exclude_ids or ()),
                     effective_min_confidence, global_limit > 0)
-            except Exception:
-                pass  # An older store has no patterns; recall still runs.
+            except Exception as _exc:
+                # Any error type: the ordinary rows must still arrive. The
+                # warning has no message text, which can hold a path.
+                global _PATH_PATTERN_WARNED
+                if not _PATH_PATTERN_WARNED:
+                    _PATH_PATTERN_WARNED = True
+                    try:
+                        import sys as _sys
+                        print(
+                            "[zmem] warning: path pattern lookup failed ("
+                            + type(_exc).__name__
+                            + "); only the ordinary rows are delivered",
+                            file=_sys.stderr,
+                        )
+                    except Exception:
+                        pass
         weighting_name = getattr(
             _schema_meta, "INJECT_RECEIPT_WEIGHTING_ENV", "ZMEM_INJECT_RECEIPT_WEIGHTING"
         )
