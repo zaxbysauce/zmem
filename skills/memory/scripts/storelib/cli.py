@@ -4473,7 +4473,8 @@ def _build_parser(only: str | None = None):
                             "surfaces; stderr advisory lines are unchanged)")
     p_add.add_argument("--path-pattern", default=None,
                        help="files that this memory is about, relative to the "
-                            "project folder, for example 'migrations/**' or "
+                            "repository folder (or the project folder without a "
+                            "repository), for example 'migrations/**' or "
                             "'**/*.tsx'. An edit of such a file delivers the "
                             "memory (local mode only)")
     p_add.add_argument("--expiry-class", type=str, dest="expiry_class", default=None,

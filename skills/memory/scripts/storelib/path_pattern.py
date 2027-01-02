@@ -5,9 +5,9 @@ pre-tool lane compares it with the file that a tool is about to change.
 
 Rules:
 
-* The pattern is relative to the project folder and always covers the whole
-  path. ``*.tsx`` is a file in the project folder itself, ``**/*.tsx`` a file at
-  any depth.
+* The pattern is relative to the repository folder, or to the project folder of
+  the host without a repository, and always covers the whole path. ``*.tsx`` is a
+  file in that folder itself, ``**/*.tsx`` a file at any depth.
 * ``*`` is any text and ``?`` one character inside one path part.
 * ``**`` stands alone in its part and is any number of folders, also none. At
   the end it is everything below the folder.

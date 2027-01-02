@@ -625,7 +625,10 @@ def test_folds():
     keeper = add(RULE)["id"]
     fold = add(RULE, "--path-pattern", FOLDER)
     assert (fold["id"], fold["result"]) == (keeper, "deduped"), fold
-    assert "path_pattern_not_applied" in [w["type"] for w in fold["warnings"]]
+    # The keeper has no pattern here, so the note must not speak of one.
+    note, = [w["message"] for w in fold["warnings"]
+             if w["type"] == "path_pattern_not_applied"]
+    assert "not applied to existing memory " + keeper in note, note
     assert box.pattern(keeper) == ""
     other = add(FIVE[0], "--path-pattern", FOLDER)["id"]
     again = add(FIVE[0], "--path-pattern", "migrations/")

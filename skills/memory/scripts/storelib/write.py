@@ -2501,9 +2501,9 @@ def add_memory(
                 _commit(conn)
             report_left_out_tags(left_out, existing["id"])
             if path_pattern and kept_pattern != path_pattern:
-                note = (f"existing memory {existing['id']} kept its own path "
-                        "pattern; the supplied one was not applied. Set it with "
-                        "update --id ... --path-pattern")
+                note = ("the supplied path pattern was not applied to existing "
+                        f"memory {existing['id']}; set it with update --id ... "
+                        "--path-pattern")
                 print(f"[zmem] dedup: {note}")
                 warns.append({"type": "path_pattern_not_applied",
                               "keeper": existing["id"], "message": note})

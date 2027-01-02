@@ -224,10 +224,11 @@ This works in local mode, for tools that name one `file_path`. In remote mode
 Two rows with different patterns are never merged by `update`, `consolidate`,
 `ingest-jsonl`, or `promote-store`; a row without a pattern differs from a row
 with one. `add` is the exception, because it does not replace a row of its own
-and a repeated capture must not store a copy each time. When `add` finds an equal memory, that memory keeps its own pattern and the command
-prints a note; `--json` has a `path_pattern_not_applied` warning. `get --json`
-shows `path_pattern`; `search --json` and `recall --json` show it on rows that
-have one. A bounded `recall` (`--max-response-bytes`, `--max-total-rows`,
+and a repeated capture must not store a copy each time. When `add` finds an
+equal memory, it does not apply the supplied pattern: that memory stays as it
+is, with its own pattern or with none. The command prints a note, and `--json`
+has a `path_pattern_not_applied` warning. `get --json` shows `path_pattern`;
+`search --json` and `recall --json` show it on rows that have one. A bounded `recall` (`--max-response-bytes`, `--max-total-rows`,
 `--max-render-tokens`, `--ids-only`, `--cursor`) does not show it.
 
 `export-jsonl` writes a pattern as its own `memory_path_pattern` record, and
