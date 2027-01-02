@@ -2515,7 +2515,7 @@ def _strict_staged_rows(spool: tempfile.SpooledTemporaryFile) -> list[tuple[str,
     text = io.TextIOWrapper(spool, encoding="utf-8", newline="\n")
     rows: list[tuple[str, dict]] = []
     path_patterns: dict[str, str] = {}
-    physical_lineno = 0
+    staged = physical_lineno = 0
     try:
         while True:
             raw_line = text.readline(MAX_LINE_CHARS + 1)
@@ -2532,10 +2532,11 @@ def _strict_staged_rows(spool: tempfile.SpooledTemporaryFile) -> list[tuple[str,
             line = raw_line.rstrip("\r\n").strip()
             if not line:
                 continue
-            if len(rows) + len(path_patterns) >= STRICT_MAX_ROWS:
+            if staged >= STRICT_MAX_ROWS:
                 raise ValueError(
                     f"input exceeds strict staging limit of {STRICT_MAX_ROWS} rows"
                 )
+            staged += 1  # A repeated pattern record counts too.
             obj = json.loads(line, object_pairs_hook=_strict_object_pairs)
             if not isinstance(obj, dict):
                 raise ValueError("line is not a JSON object")
