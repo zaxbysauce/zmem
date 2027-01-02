@@ -102,6 +102,7 @@ _LEXICAL_STOPWORDS = {
 _DECISION_FIELDS = (
     "namespace", "content", "tags", "type", "confidence", "signal",
     "taint", "source_ref", "embedding", "embedding_model", "ingestion_ts", "inject_until",
+    "path_pattern",
 )
 _DECISION_FIELDS_SQL = ", ".join(_DECISION_FIELDS)
 _EXPIRY_PROJECTION = "(SELECT inject_until FROM memory_expiry WHERE memory_id=memory.id) AS inject_until"
@@ -787,7 +788,7 @@ def _gather_neighbors(
                     "SELECT id, namespace, content, tags, type, rowid, "
                     "confidence, signal, retrieval_count, surfaced_count, "
                     "embedding, embedding_model, ingestion_ts, taint, "
-                    f"source_ref{expiry_projection} FROM memory "
+                    f"path_pattern, source_ref{expiry_projection} FROM memory "
                     "WHERE id=? AND superseded_at IS NULL AND namespace=? "
                     # A module-less append clears the primary embedding even
                     # if it cannot remove the corresponding vec0 entry.
@@ -828,13 +829,16 @@ def _refresh_live_row(conn, row_id):
     return conn.execute(
         "SELECT id, namespace, content, tags, type, rowid, confidence, signal, "
         "retrieval_count, surfaced_count, embedding, embedding_model, "
-        f"ingestion_ts, taint, source_ref, {_EXPIRY_PROJECTION} FROM memory "
+        f"ingestion_ts, taint, source_ref, path_pattern, {_EXPIRY_PROJECTION} FROM memory "
         "WHERE id=? AND superseded_at IS NULL",
         (row_id,),
     ).fetchone()
 
 
-def _mergeable_expiry(keeper, neighbor, now_epoch: float) -> bool:
+def _mergeable_fields(keeper, neighbor, now_epoch: float) -> bool:
+    """A merge keeps one deadline and one path pattern, so both must be equal."""
+    if keeper["path_pattern"] != neighbor["path_pattern"]:
+        return False
     cutoff = keeper["inject_until"]
     return cutoff == neighbor["inject_until"] and (
         cutoff is None or _parse_iso_to_epoch(cutoff) > now_epoch
@@ -1485,7 +1489,7 @@ def consolidate(
                       confidence, signal,
                       retrieval_count, surfaced_count, embedding,
                       embedding_model, ingestion_ts, taint, source_ref,
-                      {_EXPIRY_PROJECTION},
+                      path_pattern, {_EXPIRY_PROJECTION},
                       ROW_NUMBER() OVER (
                           PARTITION BY namespace
                           ORDER BY confidence * (retrieval_count + surfaced_count) DESC,
@@ -1496,7 +1500,7 @@ def consolidate(
            )
            SELECT id, namespace, content, tags, type, rowid, confidence, signal,
                   retrieval_count, surfaced_count, embedding, embedding_model,
-                  ingestion_ts, taint, source_ref, inject_until
+                  ingestion_ts, taint, source_ref, path_pattern, inject_until
            FROM ranked
            WHERE rn <= ?
            ORDER BY confidence * (retrieval_count + surfaced_count) DESC, confidence DESC,
@@ -1651,10 +1655,10 @@ def consolidate(
         # task:issue42 is then refused). Applied identically to the dry-run
         # and real paths below (both consume this filtered list), so the
         # preview claims no merge the real run refuses.
-        expiry_eligible = [
-            (nb, sim) for nb, sim in neighbors if _mergeable_expiry(seed, nb, eligibility_now)
+        mergeable = [
+            (nb, sim) for nb, sim in neighbors if _mergeable_fields(seed, nb, eligibility_now)
         ]
-        admitted = _admitted_neighbors(seed, expiry_eligible)
+        admitted = _admitted_neighbors(seed, mergeable)
 
         # Contradiction guard (issue #49 Deliverable A): similarity cannot
         # distinguish "always X" from "never X" — they are near-duplicates by
@@ -1944,7 +1948,7 @@ def consolidate(
                           f"changed after selection; absorb refused, row left "
                           f"as it is", file=sys.stderr)
                     continue
-                if not _mergeable_expiry(seed, _locked_nb, cluster_epoch):
+                if not _mergeable_fields(seed, _locked_nb, cluster_epoch):
                     continue
                 nb_row = _locked_nb
                 cluster_attempted_ids.append(nb_row["id"])

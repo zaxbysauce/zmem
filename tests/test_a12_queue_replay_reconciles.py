@@ -499,7 +499,7 @@ def test_a_replayed_identical_add_does_not_report():
             assert "procedure_retirement_error" not in receipt, receipt
 
 
-def test_a_replayed_renewal_retries_but_does_not_report():
+def test_a_replayed_renewal_reports_like_its_first_application():
     # The add renews the expired fact, so it changes a row that holds its own text.
     fact = "the relay runs on the old host"
     with _store() as store:
@@ -534,15 +534,22 @@ def test_a_replayed_renewal_retries_but_does_not_report():
             "SELECT inject_until FROM memory_expiry WHERE memory_id='expired-fact'"
         ).fetchone()[0] == "2099-01-01T00:00:00Z"
 
-        # The ledger holds the same for an equal add that came after the renewal and
-        # changed nothing, so neither of the two may report on a replay.
-        for replayed, status in ((op, "duplicate"), (later, "committed"), (later, "duplicate")):
+        # Issue #768: the ledger tells the renewal from an equal add that came
+        # after it and changed nothing. A store before schema 21 has no flag.
+        kept = first["procedure_retirement_error"]
+        for replayed, status, error in (
+                (op, "duplicate", kept), (later, "committed", None),
+                (later, "duplicate", None)):
             [receipt] = _apply(store, replayed)
             assert (receipt["status"], receipt["canonical_id"]) == (status, "expired-fact")
-            assert "procedure_retirement_error" not in receipt, receipt
+            assert receipt.get("procedure_retirement_error") == error, receipt
+        store.conn.execute("UPDATE applied_ops SET changed=NULL")
+        store.conn.commit()
+        [receipt] = _apply(store, op)
+        assert "procedure_retirement_error" not in receipt, receipt
         assert installed.exists()
 
-        # The replay is silent, but it finishes the retirement when nothing blocks it.
+        # A replay finishes the retirement when nothing blocks it.
         skill.write_bytes(original)
         [receipt] = _apply(store, op)
         assert receipt["status"] == "duplicate", receipt

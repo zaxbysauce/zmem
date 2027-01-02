@@ -118,7 +118,7 @@ store or host config. Checks:
 - Python version (supported floor 3.11) + SQLite FTS5
 - Node and a usable Git Bash/Cygwin shell on Windows
 - best-effort read/write access to the store path
-- schema compatibility against current v20
+- schema compatibility against current v21
 - v9 append-only lineage columns present (`valid_until`/`update_of`/`taint`)
 - v10 entity identity tables present and non-vacuous (`entity`/`entity_alias`/
   `memory_entity`); inspect deeper with `store.py entity-list`
@@ -785,6 +785,10 @@ ring is not consulted for it. `ZMEM_PRETOOL_SANITIZE=0` restores the previous
 raw-text query; sanitation is also skipped whenever `ZMEM_QUERY_CONTEXT=0`.
 It applies only on hosts that send the private tool input (the local hook
 path); the fleet broker and the OpenCode bridge do not.
+
+A local edit has a second way to a memory: the path pattern of the memory
+(issue #738). It does not use the query, so it also works when the file name
+says nothing. See [path patterns](cli-reference.md#path-patterns).
 
 This feature shipped under issue #155's published measurement decision (the
 2026-09-19 fail-closed INSUFFICIENT outcome); #155's predeclared measurement
@@ -2729,7 +2733,9 @@ flag the backup always runs. Also single-flighted (its own lockfile).
 ```
 <interpreter> <store.py> restore --from <snapshot.sqlite> [--force] [--out-dir DIR]
 ```
-Refuses unless `--force` when a store already exists. The snapshot is staged
+Refuses unless `--force` when a store already exists. A store with a newer
+schema than the client supports is refused also with `--force`: stop all
+clients and move that store and its sidecars away first. The snapshot is staged
 on a private copy and **proven** before anything replaces the live store: its
 own `integrity_check`, its identity (the v1 core columns), a migration to the
 running schema, and a semantic required-shape proof against a fresh store

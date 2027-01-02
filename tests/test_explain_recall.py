@@ -654,9 +654,9 @@ class ExplainSafetyTests(ExplainFixtureBase):
         # v16 (#175): SUPPORTED advanced 15 -> 16 (entity kinds v2); the
         # forward ceiling deliberately stayed 15 for the constrained rebuild.
         # v18 adds the additive event occurrence schema; v20 adds per-row
-        # state revisions and is upgrade-required for clients.
-        self.assertEqual(schema_meta.SUPPORTED_SCHEMA_VERSION, 20)
-        self.assertEqual(schema_meta.FORWARD_COMPAT_SCHEMA_VERSION, 20)
+        # state revisions, v21 the path pattern; both need an upgrade.
+        self.assertEqual(schema_meta.SUPPORTED_SCHEMA_VERSION, 21)
+        self.assertEqual(schema_meta.FORWARD_COMPAT_SCHEMA_VERSION, 21)
 
 
 class ExplainTemporalArmTest(unittest.TestCase):

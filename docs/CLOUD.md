@@ -632,7 +632,8 @@ ingest-jsonl --in FILE --trust untrusted-peer \
 ```
 
 Peer mode clamps self-declared trust fields (taint, signal grounding,
-confidence, trust score, usage counters and state revision), stamps
+confidence, trust score, usage counters and state revision), drops path
+patterns (a match would skip the relevance check before an edit), stamps
 caller-derived attribution and provenance, gates EVERY record kind against
 the allow-list (evidence records refused outright), refuses `type: event`
 rows (issue #503: the default lane refuses the row and ends its summary line

@@ -30,6 +30,7 @@ from storelib import beliefs as _beliefs
 from storelib import readonly as _readonly_store
 from storelib import session_registry as _session_registry
 from storelib.organize import organize
+from storelib.path_pattern import normalize_pattern
 from storelib.entity import (
     ENTITY_KINDS,
     _DisplayRedactionUnavailable,
@@ -4487,6 +4488,12 @@ def _build_parser(only: str | None = None):
                             "as JSON on stdout instead of the human lines "
                             "(issue #65, 10.8 — consumed by the MCP/Hermes add "
                             "surfaces; stderr advisory lines are unchanged)")
+    p_add.add_argument("--path-pattern", default=None,
+                       help="files that this memory is about, relative to the "
+                            "repository folder (or the project folder without a "
+                            "repository), for example 'migrations/**' or "
+                            "'**/*.tsx'. An edit of such a file delivers the "
+                            "memory (local mode only)")
     p_add.add_argument("--expiry-class", type=str, dest="expiry_class", default=None,
                        choices=list(STATE_EXPIRY_CLASSES),
                        help="state expiry class: endpoint, setting, or metric")
@@ -5255,6 +5262,14 @@ def _build_parser(only: str | None = None):
                             "warnings) as JSON on stdout instead of the human lines "
                             "(issue #65, 10.8 — consumed by the MCP/Hermes update "
                             "surfaces; stderr advisory lines are unchanged)")
+    p_update_pattern = p_upd.add_mutually_exclusive_group()
+    p_update_pattern.add_argument(
+        "--path-pattern", default=None,
+        help="set the path pattern; without this option the new row keeps the "
+             "pattern of the old one (local mode only)")
+    p_update_pattern.add_argument(
+        "--clear-path-pattern", action="store_true", default=None,
+        help="the new row gets no path pattern (local mode only)")
     p_upd.add_argument("--expiry-class", type=str, dest="expiry_class", default=None,
                        choices=list(STATE_EXPIRY_CLASSES),
                        help="state expiry class: endpoint, setting, or metric "
@@ -6889,7 +6904,8 @@ def main(*, lean: bool = False):
         metadata_options = (
             "namespace", "expected_old_namespace", "type", "tags", "source_ref",
             "source_ref_file", "confidence", "signal", "taint", "reason",
-            "evidence", "expiry_class", "inject_until",
+            "evidence", "expiry_class", "inject_until", "path_pattern",
+            "clear_path_pattern",
         )
         if any(getattr(args, key) is not None for key in metadata_options):
             p_upd.error("conditional correction updates content only")
@@ -8984,6 +9000,8 @@ def main(*, lean: bool = False):
                 elif args.capture_source_ts is not None:
                     raise ValueError("capture source timestamp requires a capture operation ID")
                 validate_write_content(args.content)
+                if args.path_pattern is not None:
+                    capture_options["path_pattern"] = normalize_pattern(args.path_pattern)
                 # Under --json the human progress lines ([zmem] added …,
                 # dedup/links notices) go to STDERR so stdout is pure JSON —
                 # the MCP/Hermes surfaces parse it directly (issue #65, 10.8).
@@ -9100,6 +9118,8 @@ def main(*, lean: bool = False):
                         "confidence": args.confidence,
                         "taint": args.taint,
                     }
+                    if args.path_pattern is not None:
+                        quarantine_row["path_pattern"] = capture_options["path_pattern"]
                     # Same sink resolution as every other importer writer
                     # (sync/_ingest_row): the quarantine dir belongs to the
                     # STORE, never to a divergent ZMEM_DATA — one store, one
@@ -9204,6 +9224,9 @@ def main(*, lean: bool = False):
                 else:
                     source_ref = args.source_ref
                 validate_write_content(content)
+                path_pattern = "" if args.clear_path_pattern else args.path_pattern
+                if args.path_pattern is not None:
+                    path_pattern = normalize_pattern(args.path_pattern)
                 # Same stdout discipline as add --json (issue #65, 10.8).
                 if args.json:
                     sys.stdout, _human_out = sys.stderr, sys.stdout
@@ -9245,6 +9268,7 @@ def main(*, lean: bool = False):
                             expiry_class=args.expiry_class,
                             inject_until=args.inject_until,
                             skip_dedup=getattr(args, "no_dedup", False),
+                            path_pattern=path_pattern,
                         )
                 finally:
                     if _human_out is not None:
