@@ -1,9 +1,8 @@
 """What ``store.py cutover`` compares, and what it must not call equal (#772).
 
 The helpers and the ``psycopg`` stand-in come from test_product_cutover. The
-stand-in returns canned rows, so the checks of the PostgreSQL statements here
-only read their text. check_cutover in tests/frozen/run_557_pg_gateway.py runs
-them on a real server.
+stand-in returns canned rows and runs no SQL. check_cutover in
+tests/frozen/run_557_pg_gateway.py runs the statements on a real server.
 """
 from __future__ import annotations
 
@@ -46,14 +45,6 @@ def test_server_settings_that_change_a_digest_are_pinned():
                     "quote_all_identifiers=off", "DateStyle=ISO",
                     "IntervalStyle=postgres"):
         assert f"-c {setting} " in options + " ", (setting, options)
-
-
-def test_statements_read_rights_and_policies():
-    """Text only: no server runs these statements here."""
-    shape = _connect(_pg())[1][1]
-    for part in ("x.is_grantable", "a.attacl", "pg_policy", "y.polcmd",
-                 "y.polpermissive", "y.polroles", "y.polqual", "y.polwithcheck"):
-        assert part in shape, part
 
 
 def test_rights_that_are_not_compared_are_named():
@@ -108,6 +99,30 @@ def test_an_old_lost_link_is_not_hidden_by_a_newer_one():
             "new": ({"uncertain_work"}, {}, one),
             "changed_new": ({"uncertain_work"}, {}, one),
             "both": ({"unexpected_differences", "uncertain_work"}, one, one)}, found
+
+
+def test_a_row_without_a_primary_key_is_paired_by_its_unique_columns():
+    """A changed row is one row, so the later of its two times counts."""
+    with _case() as case:
+        source = case.store("source", 2)
+        case.change(
+            source,
+            ("INSERT INTO memory_link VALUES (?, ?, 'related', 0.5, ?)",
+             (_id(1), _id(2), BEFORE)),
+            ("INSERT INTO entity VALUES ('e1', 'tool', 'one', ?, ?)", (BEFORE, BEFORE)),
+            ("INSERT INTO entity VALUES ('e2', 'tool', 'two', ?, ?)", (BEFORE, AFTER)),
+            "INSERT INTO entity_alias VALUES ('e1', 'alias')")
+        manifest = case.manifest(source)
+        found = {}
+        for name, statement in {
+                "link": f"UPDATE memory_link SET score=0.4, created_at='{AFTER}'",
+                "alias": "UPDATE entity_alias SET entity_id='e2'"}.items():
+            report, blocked = case.compare(manifest, case.copy(source, name, statement))
+            found[name] = (blocked, _totals(report["unexpected"]),
+                           _totals(report["uncertain"]))
+        assert found == {
+            "link": ({"uncertain_work"}, {}, {"lineage": 1}),
+            "alias": ({"uncertain_work"}, {}, {"other_records": 1})}, found
 
 
 def test_postgres_links_keep_their_own_time():
