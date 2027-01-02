@@ -103,6 +103,17 @@ print(json.dumps([first, alone, folded]))
 """
 
 
+# Imports a file. Every text gets one vector, as in the checks above.
+NEAR_IMPORT = SAME_VECTOR + r"""
+from storelib import sync
+sync.prepare_embedding = lambda *args, **kwargs: SameVector()
+with contextlib.redirect_stdout(io.StringIO()) as said:
+    code = sync.cmd_ingest_jsonl(conn, in_path=sys.argv[3], source_ref=None)
+conn.close()
+print(json.dumps({"code": code, "said": said.getvalue()}))
+"""
+
+
 class _Store:
     """One isolated store that is driven through the real command line."""
 
@@ -514,6 +525,166 @@ def test_import_cannot_revive_without_authority():
             assert right.deadline(shared) == (EXPIRED, "endpoint"), (lane, right.deadline(shared))
             assert right.sql("SELECT content FROM memory WHERE id=?",
                              (shared,))[0]["content"] == FACT, lane
+
+
+PATTERN = ("--path-pattern", "migrations/**")
+
+
+def _facts(store):
+    """The live rows: id -> (path pattern, deadline)."""
+    return {row["id"]: (row["path_pattern"], row["inject_until"]) for row in store.sql(
+        "SELECT m.id, m.path_pattern, e.inject_until FROM memory m "
+        "LEFT JOIN memory_expiry e ON e.memory_id=m.id WHERE m.superseded_at IS NULL")}
+
+
+@contextlib.contextmanager
+def _equal_facts(*extra, local=()):
+    """A store with a live fact, and one where an equal fact has expired.
+
+    The two rows have different ids, so an import has to look for the text.
+    """
+    later = future_timestamp(days=20)
+    with _store() as left, _store() as right:
+        incoming = left.add_state(FACT, later, *extra)["id"]
+        mine = right.add_state(FACT, future_timestamp(days=10), *local)["id"]
+        right.expire(mine)
+        yield left, right, incoming, mine, later
+
+
+def test_import_renews_an_equal_expired_row():
+    """#772 item 100: the import follows the rules of an equal local add."""
+    state = "SELECT state_rev, trust_score, confidence, tags FROM memory"
+    for extra in ((), PATTERN):
+        with _equal_facts(*extra, local=extra) as (left, right, _incoming, mine, later):
+            path = _export(left)
+            before = [tuple(row) for row in right.sql(state)]
+            # The second import finds an active row and changes nothing.
+            for counts in ("expiry_applied=1 expiry_malformed=0 expiry_skipped=0",
+                           "expiry_applied=0 expiry_malformed=0 expiry_skipped=1"):
+                done = _ingest(right, path)
+                assert done.returncode == 0, (extra, done.stderr[-1500:])
+                assert _facts(right) == {mine: ("".join(extra[1:]), later)}, (
+                    extra, _facts(right))
+                assert "deduped=1" in done.stdout and counts in done.stdout, done.stdout
+                assert ("renewed" in done.stderr) == ("applied=1" in counts), done.stderr
+            assert [tuple(row) for row in right.sql(state)] == before, extra
+            assert len(right.sql("SELECT memory_id FROM memory_expiry")) == 1, extra
+            found = right.passive(FACT)
+            assert [row["id"] for row in found["results"]] == [mine], (extra, found)
+
+
+def test_strict_import_keeps_both_rows():
+    """`--strict` keeps every id, so the live fact is a row of its own."""
+    for extra in ((), PATTERN):
+        pattern = "".join(extra[1:])
+        with _equal_facts(*extra, local=extra) as (left, right, incoming, mine, later):
+            path = _export(left)
+            for counts in ("expiry_applied=1 identical=0", "expiry_applied=0 identical=1"):
+                done = _ingest(right, path, "--strict")
+                assert done.returncode == 0, (extra, done.stderr[-1500:])
+                assert counts in done.stderr, (extra, done.stderr[-1500:])
+                assert _facts(right) == {mine: (pattern, EXPIRED),
+                                         incoming: (pattern, later)}, (extra, _facts(right))
+
+
+def test_import_keeps_the_limits_of_a_renewal():
+    """A past deadline, an active row, a peer file, and the worse taint."""
+    with _equal_facts() as (left, right, incoming, mine, _later):
+        left.expire(incoming, "2026-01-05T00:00:00Z")
+        done = _ingest(right, _export(left))
+        assert done.returncode == 0 and "expiry_skipped=1" in done.stdout, done.stdout
+        assert _facts(right) == {mine: ("", EXPIRED)}, _facts(right)
+    with _equal_facts() as (left, right, incoming, mine, _later):
+        kept = future_timestamp(days=3)
+        right.expire(mine, kept)
+        done = _ingest(right, _export(left))
+        assert done.returncode == 0 and "expiry_skipped=1" in done.stdout, done.stdout
+        assert _facts(right) == {mine: ("", kept)}, _facts(right)
+    with _equal_facts() as (left, right, incoming, mine, later):
+        done = _ingest(right, _export(left), "--trust", "untrusted-peer",
+                       "--allow-namespace", NS)
+        assert done.returncode == 0, done.stderr[-1500:]
+        assert _facts(right) == {mine: ("", EXPIRED), incoming: ("", later)}, _facts(right)
+    with _equal_facts("--taint", "untrusted_web") as (left, right, _incoming, mine, later):
+        assert _ingest(right, _export(left)).returncode == 0
+        assert _facts(right) == {mine: ("", later)}, _facts(right)
+        taint = right.sql("SELECT taint FROM memory WHERE id=?", (mine,))[0]["taint"]
+        assert taint == "untrusted_web", taint
+
+
+def test_import_renews_only_the_row_with_the_same_pattern():
+    with _equal_facts(*PATTERN) as (left, right, incoming, mine, later):
+        assert _ingest(right, _export(left)).returncode == 0
+        assert _facts(right) == {mine: ("", EXPIRED), incoming: (PATTERN[1], later)}, (
+            _facts(right))
+    with _equal_facts(*PATTERN) as (left, right, _incoming, mine, later):
+        marked = right.add_state(FACT, future_timestamp(days=5), "--no-dedup", *PATTERN)["id"]
+        right.expire(marked)
+        for _ in range(2):
+            assert _ingest(right, _export(left)).returncode == 0
+            assert _facts(right) == {mine: ("", EXPIRED), marked: (PATTERN[1], later)}, (
+                _facts(right))
+
+
+def test_import_of_a_live_and_an_expired_copy():
+    """One file holds both copies; their order must not decide the result."""
+    later = future_timestamp(days=20)
+    with _store() as left:
+        rows = [left.add_state(FACT, later, "--no-dedup")["id"] for _ in range(2)]
+        left.expire(rows[0])
+        records = [json.loads(line) for line in
+                   _export(left).read_text(encoding="utf-8").splitlines()]
+        for order in (rows, rows[::-1]):
+            with _store() as right:
+                path = right.root / "file.jsonl"
+                path.write_text("".join(
+                    json.dumps(record) + "\n" for memory_id in order for record in records
+                    if memory_id in (record.get("id"), record.get("memory_id"))),
+                    encoding="utf-8")
+                done = _ingest(right, path)
+                assert "added=1" in done.stdout and "deduped=1" in done.stdout, done.stdout
+                assert _facts(right) == {order[0]: ("", later)}, (order, _facts(right))
+
+
+def test_promote_store_renews_an_equal_expired_row():
+    """`promote-store` writes through the same function."""
+    with _equal_facts() as (left, right, _incoming, mine, later):
+        for flags, until, tally in (
+                (("--dry-run",), EXPIRED, " memory_expiry=1"),
+                ((), later, " memory_expiry=1"),
+                (("--dry-run",), later, " memory_expiry_orphan_skipped=1"),
+                ((), later, " memory_expiry_orphan_skipped=1")):
+            done = right.python(str(SCRIPTS / "store.py"), "promote-store",
+                                "--from", str(left.path), *flags)
+            assert done.returncode == 0, (flags, done.stderr[-1500:])
+            assert _facts(right) == {mine: ("", until)}, (flags, _facts(right))
+            assert tally in done.stdout, (flags, done.stdout)
+
+
+def test_import_does_not_revive_a_near_match():
+    """A similar live fact is stored; the old text stays expired."""
+    later = future_timestamp(days=20)
+    text = "The orchard gateway endpoint uses port "
+    with _store() as left, _store() as right:
+        incoming = left.add_state(text + "beta", later)["id"]
+        path = _export(left)
+        mine = right.add_state(text + "alpha", future_timestamp(days=10))["id"]
+
+        def near_import():
+            done = right.python("-c", NEAR_IMPORT, str(SCRIPTS), str(right.path), str(path))
+            assert done.returncode == 0, done.stderr[-1500:]
+            out = json.loads(done.stdout)
+            assert out["code"] == 0, out
+            return out["said"]
+
+        # Control: an active row still absorbs a near match.
+        assert "deduped=1" in near_import() and list(_facts(right)) == [mine], _facts(right)
+        right.expire(mine)
+        for counts in ("added=1", " skipped=1 malformed=0"):
+            said = near_import()
+            assert counts in said, said
+            assert _facts(right) == {mine: ("", EXPIRED), incoming: ("", later)}, (
+                _facts(right))
 
 
 if __name__ == "__main__":

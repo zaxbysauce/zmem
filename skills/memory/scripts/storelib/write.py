@@ -2464,6 +2464,18 @@ def add_memory(
                 )
 
         if existing:
+            # The search above does not read patterns. An equal row with this
+            # pattern is the better keeper; without one, the add still folds.
+            kept_pattern = conn.execute(
+                "SELECT path_pattern FROM memory WHERE id=?",
+                (existing["id"],)).fetchone()[0]
+            if kept_pattern != path_pattern:
+                twin = _equal_row_with_pattern(
+                    conn, namespace=namespace, mid="", content=content, tags=tags,
+                    type_=type_, pattern=path_pattern, durable_only=durable_keeper_only)
+                if twin:
+                    existing, dedup_sim, add_fold_exact = {"id": twin}, 1.0, True
+                    kept_pattern = path_pattern
             if exact_row_retargeted:
                 # Fires only here — after EVERY fold-rejection guard (polarity
                 # above, and there is no further add-path rejection) has
@@ -2494,9 +2506,6 @@ def add_memory(
             kept_expiry = conn.execute(
                 "SELECT expiry_class, inject_until FROM memory_expiry WHERE memory_id=?",
                 (existing["id"],)).fetchone()
-            kept_pattern = conn.execute(
-                "SELECT path_pattern FROM memory WHERE id=?",
-                (existing["id"],)).fetchone()[0]
             if started_tx:
                 _commit(conn)
             report_left_out_tags(left_out, existing["id"])

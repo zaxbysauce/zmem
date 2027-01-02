@@ -81,6 +81,10 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
+- **An imported fact keeps its deadline** ([#772](https://github.com/zaxbysauce/zmem/issues/772)): an import could merge a live state fact into an expired one with the same text and drop the new deadline, so the fact stayed expired. The import now renews the expired fact, as an equal `add` does. `promote-store` does the same. A live fact that is only similar to an expired one is stored as its own memory.
+- **`add --path-pattern` finds the memory with the same pattern** ([#772](https://github.com/zaxbysauce/zmem/issues/772)): when several memories have the same text, `add` now takes the one with the same pattern. If there is none, it still merges and prints a note.
+- **The return to schema 20 keeps purged text away** ([#772](https://github.com/zaxbysauce/zmem/issues/772)): an old backup still has the text of memories that were purged later. `CUTOVER.md` now says how to purge them again before the clients start.
+
 - **A repeated queued operation returns its first result**
   ([#768](https://github.com/zaxbysauce/zmem/issues/768)). When a renewal is sent again,
   it reports a failed procedure retirement again and does not lose it.

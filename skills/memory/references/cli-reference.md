@@ -224,10 +224,12 @@ This works in local mode, for tools that name one `file_path`. In remote mode
 Two rows with different patterns are never merged by `update`, `consolidate`,
 `ingest-jsonl`, or `promote-store`; a row without a pattern differs from a row
 with one. `add` is the exception, because it does not replace a row of its own
-and a repeated capture must not store a copy each time. When `add` finds an
-equal memory, it does not apply the supplied pattern: that memory stays as it
-is, with its own pattern or with none. The command prints a note, and `--json`
-has a `path_pattern_not_applied` warning. `get --json` shows `path_pattern`;
+and a repeated capture must not store a copy each time. Of several equal
+memories, `add` takes the one with the same pattern (or with none, if you supply
+none). If there is no such memory, `add` does not apply the supplied pattern: the
+memory that it finds stays as it is, with its own pattern or with none. The
+command prints a note, and `--json` has a `path_pattern_not_applied` warning.
+`get --json` shows `path_pattern`;
 `search --json` and `recall --json` show it on rows that have one. A bounded `recall` (`--max-response-bytes`, `--max-total-rows`,
 `--max-render-tokens`, `--ids-only`, `--cursor`) does not show it.
 
@@ -317,6 +319,12 @@ in the file is skipped. Two different live deadlines for one row stay a
 conflict: `--strict` and a file with evidence records refuse the whole file,
 other files count the record as malformed. `--trust untrusted-peer` can never
 change the deadline of an existing row.
+
+An imported state fact can also have the text of an expired local row with
+another id. Then `ingest-jsonl` and `promote-store` renew the local row with the
+incoming deadline, as an equal `add` does, and the incoming id is not stored.
+`--strict` and a file with evidence records keep both rows. A fact with a text
+that is only similar never changes an expired row.
 
 One row holds at most 4,096 characters of tags. Safety markers stay first, then
 structure markers, then the tags of the kept row, then the new ones. In each row the
