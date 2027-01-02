@@ -430,20 +430,37 @@ def _meta_time(key: str, value: str, created: dict) -> float | None:
     return None
 
 
+def _unique_key(conn, table: str, usable: set) -> list:
+    """The columns that name one row of a table without a primary key: those of
+    a unique index that is not partial. A NULL does not name a row, so each
+    column must be in ``usable``, the compared NOT NULL columns."""
+    found = []
+    for index in conn.execute(f"PRAGMA index_list({_quoted(table)})").fetchall():
+        if index[2] and not index[4]:
+            columns = [item[2] for item in
+                       conn.execute(f"PRAGMA index_info({_quoted(index[1])})")]
+            if usable.issuperset(columns):
+                found.append(columns)
+    return min(found, key=lambda columns: (len(columns), columns), default=[])
+
+
 def _read_sqlite_table(conn, table: str, tables: set, rows: _Rows) -> None:
     from storelib.purge import _FIXED_META_KEYS
 
     left_out = _NOT_COMPARED["sqlite"]["columns"]
-    info = [(item[1], item[5]) for item in
+    info = [(item[1], item[5], item[3]) for item in
             conn.execute(f"PRAGMA table_xinfo({_quoted(table)})")
             if f"{table}.{item[1]}" not in left_out]
-    names = [name for name, _ in info]
+    names = [name for name, _, _ in info]
     selected = ", ".join(f"t.{_quoted(name)}" for name in names)
     parent = _TIME_OF.get(table)
     selected += (", NULL" if parent is None or parent[0] not in tables else
                  f", (SELECT max(p.{parent[1]}) FROM {parent[0]} p "
                  f"WHERE p.id = t.{parent[2]})")
-    keys = [index for index, (_, primary) in enumerate(info) if primary]
+    keys = [index for index, (_, primary, _) in enumerate(info) if primary]
+    if not keys:
+        keys = [names.index(name) for name in _unique_key(
+            conn, table, {name for name, _, required in info if required})]
     times = [index for index, name in enumerate(names) if _TIME_COLUMN_RE.fullmatch(name)]
     for item in _bounded(conn.execute(f"SELECT {selected} FROM {_quoted(table)} t")):
         values = tuple(item)[:-1]
@@ -461,6 +478,7 @@ def _read_sqlite_table(conn, table: str, tables: set, rows: _Rows) -> None:
             ))
             continue
         at = _epoch(item[len(names)], *(values[index] for index in times))
+        row_key = [values[index] for index in keys] or list(values)
         if table == "meta":
             key, value = str(named["key"]), str(named["value"])
             if not _meta_compared(key):
@@ -471,12 +489,10 @@ def _read_sqlite_table(conn, table: str, tables: set, rows: _Rows) -> None:
                      _meta_time(key, value, rows.found["identity"]), _digest(value))
             rows.other += key not in _FIXED_META_KEYS
         elif table in _LINKED:
-            part = [values[index] for index in keys] or list(values)
             rows.row(table, str(named[_LINKED[table][1]]), at,
-                     _digest([table, list(named.items())]), _digest([table, part]))
+                     _digest([table, list(named.items())]), _digest([table, row_key]))
         else:
-            rows.row(table, _digest([values[index] for index in keys] or list(values)),
-                     at, _digest(list(named.items())))
+            rows.row(table, _digest(row_key), at, _digest(list(named.items())))
 
 
 def _sqlite_state(path: Path) -> dict:
