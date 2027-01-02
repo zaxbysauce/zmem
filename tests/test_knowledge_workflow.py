@@ -970,9 +970,13 @@ class WithdrawalWindowTests(unittest.TestCase):
                 step = step[len(aside):]
             if step == "run knowledge retry":
                 reply = self._run(workflow.retry)
-            else:
-                self.assertEqual(step, self.REPEAT, reply)
-                reply = self._save(text)
+                continue
+            self.assertIn(step, (self.REPEAT, self.AGAIN, self.LIVE), reply)
+            if step == self.LIVE:
+                live = self._live().full_sha256
+                self._lands(next(t for t in (NOTE_V1, NOTE_V2, NOTE_V3)
+                                 if self._digest(t) == live))
+            reply = self._save(text)
         self.assertTrue(reply["ok"], reply)
         self.assertEqual(self._live().full_sha256, self._digest(text))
         self.assertIs(self._save(text)["unchanged"], True)
@@ -1053,6 +1057,106 @@ class WithdrawalWindowTests(unittest.TestCase):
         self.assertEqual(ended[0]["pointer"]["status"], "cas_stale")
         self._follow(ended[0], NOTE_V2)
         self.assertEqual(self._live().version, 2)
+
+    def _stakes_over(self, text, other_text):
+        """A capture of ``other_text`` stakes when this one has passed the
+        journal.  This one stakes over it, and the other one links first.
+        Returns both replies."""
+        other_staked, staked = threading.Event(), threading.Event()
+        link = store_knowledge.link_pointer
+        get_intent, replies = self.env.delivery.get_intent, []
+
+        def other_capture():
+            conn = _open_rw(self.env.store_path)
+            try:
+                replies.append(workflow.capture(
+                    **self.WHO, mode="local", conn=conn, text=other_text,
+                    config=self.env.config(), journal=self.env.journal,
+                    delivery=self.env.delivery))
+            finally:
+                conn.close()
+
+        other = threading.Thread(target=other_capture, daemon=True)
+        start = self._once(other.start)
+
+        def late_look(*args, **kwargs):
+            if threading.current_thread() is not other:
+                start()
+                other_staked.wait(60)
+            return get_intent(*args, **kwargs)
+
+        def late_link(*args, **kwargs):
+            if threading.current_thread() is other:
+                other_staked.set()
+                staked.wait(60)
+            else:
+                staked.set()
+                other.join(60)
+            return link(*args, **kwargs)
+
+        with mock.patch.object(self.env.delivery, "get_intent", late_look), \
+                mock.patch.object(store_knowledge, "link_pointer", late_link):
+            try:
+                reply = self._save(text)
+            finally:
+                staked.set()
+                other.join(60)
+        self.assertEqual(len(replies), 1, "the other capture did not end")
+        return reply, replies[0]
+
+    def test_repeat_that_loses_to_other_text_can_land(self):
+        """The journal entry of the repeated text has ended, so a retry
+        cannot use its stake.  The next capture must not use it either."""
+        self._fresh()
+        self._save(NOTE_V1)
+        reply, other = self._stakes_over(NOTE_V1, NOTE_V2)
+        self.assertEqual((other["ok"], other["version"]), (True, 2), other)
+        self.assertEqual((reply["pointer"]["status"], reply["journal_state"]),
+                         ("cas_stale", None))
+        self.assertFalse(self._run(workflow.retry)["ok"])
+        self.assertEqual(reply.get("next_actions"), [self.AGAIN])
+        self._follow(reply, NOTE_V1)
+        self.assertEqual(self._live().version, 3)
+
+    def test_same_text_landed_as_a_later_version(self):
+        """After a withdrawal: this capture stakes version 2, other text
+        takes that number, and a capture of the same text lands version 3."""
+        self._fresh()
+        self._save(NOTE_V1)
+        self._end_pointer()
+
+        def others():
+            self.assertEqual(self._lands(NOTE_V3), 2)
+            self.assertEqual(self._lands(NOTE_V2), 3)
+
+        with self._meanwhile("record_intent", self._once(others)):
+            reply = self._save(NOTE_V2)
+        self.assertEqual((reply["pointer"]["status"], reply["journal_state"]),
+                         ("cas_stale", "applied"))
+        self.assertEqual(reply.get("next_actions"), [self.AGAIN])
+        again = self._save(NOTE_V2)
+        self.assertEqual((again["pointer"]["status"], again["version"]),
+                         ("noop", 3))
+        self._follow(reply, NOTE_V2)
+
+    def test_stale_stake_of_an_unfinished_capture_names_a_step(self):
+        """The fixed stake is kept, and a retry cannot land it."""
+        self._fresh()
+        row_id = self._save(NOTE_V1)["pointer"]["row_id"]
+        self._stopped_before_link(NOTE_V2)
+        other = prepare_document("notes", "run-notes", NOTE_V3)
+        store_knowledge.link_pointer(
+            self.conn, namespace="user:global", target="notes",
+            key="run-notes", version=2, full_sha256=other.digest,
+            summary="s", locator=other.locator, expected_row_id=row_id)
+        reply = self._save(NOTE_V2)
+        self.assertEqual((reply["pointer"]["status"], reply["journal_state"]),
+                         ("cas_stale", "quarantined"))
+        self.assertEqual(self._intent()["expected_row_id"], row_id)
+        self.assertFalse(self._run(workflow.retry)["ok"])
+        self.assertEqual(reply.get("next_actions"), [self.LIVE])
+        self._follow(reply, NOTE_V2)
+        self.assertEqual(self._live().version, 3)
 
     def test_same_text_staked_again_before_a_restore(self):
         """Both captures saw the withdrawal, and the other one wrote the
@@ -1328,11 +1432,9 @@ class WithdrawalWindowTests(unittest.TestCase):
                 self.assertIn("another capture", reply["warning"])
                 self.assertEqual(
                     reply["next_actions"],
-                    [self.OTHER, self.LIVE] if started else [self.LIVE])
+                    [self.OTHER, self.AGAIN] if started else [self.AGAIN])
                 if started:
                     self.assertEqual(self._lands(NOTE_V3), 2)
-                live = NOTE_V3 if started else NOTE_V1
-                self.assertEqual(self._lands(live), 2 if started else 1)
                 self.assertEqual(self._lands(NOTE_V2), 3 if started else 2)
 
     def test_moved_pointer_is_not_called_withdrawn(self):
