@@ -1440,6 +1440,8 @@ def _cmd_ops_flush(conn, args) -> int:
             {"ok": True, "receipts": [], "count": 0,
              "expired_total": _opqueue.expired_total("local", env)}) + chr(10))
         return 0
+    pending_ids = {entry.get("op_id") for entry in pending
+                   if isinstance(entry.get("op_id"), str)}
     store_py = Path(__file__).resolve().parents[1] / "store.py"
     import subprocess as _sp
     flush_started = time.monotonic()
@@ -1523,7 +1525,8 @@ def _cmd_ops_flush(conn, args) -> int:
         # AC10: mark THIS chunk before the next one runs — a failing later
         # chunk keeps the earlier receipts marked and leaves the rest
         # pending.
-        _opqueue.mark_receipts("local", chunk_receipts, env)
+        _opqueue.mark_receipts("local", chunk_receipts, env,
+                               pending_before=pending_ids)
         all_receipts.extend(chunk_receipts)
     expired_total = _opqueue.expired_total("local", env)
     sys.stdout.write(_json.dumps(

@@ -811,9 +811,10 @@ def pending(principal: str, env=None) -> list[dict[str, Any]]:
 
 
 def mark_receipts(principal: str, receipts: list[Mapping[str, Any]],
-                  env=None) -> None:
+                  env=None, *, pending_before=frozenset()) -> None:
     """Update matching entries' status/receipt by op_id (locked atomic
-    rewrite; a torn tail is preserved, never deleted)."""
+    rewrite; a torn tail is preserved, never deleted). ``pending_before`` has
+    the IDs that were pending when the calling flush read the queue."""
     path = queue_path(principal, env)
     with _queue_lock(path):
         entries, torn = _read_file(path, strict=True)
@@ -849,11 +850,14 @@ def mark_receipts(principal: str, receipts: list[Mapping[str, Any]],
             if (outcome.get("status") == "blocked"
                     and outcome.get("error") == "dependency_not_committed"):
                 blocked_children.setdefault(dependency, []).append(op_id)
-        # A second flush can commit the parent before this older answer about
-        # the child arrives (issue #772). The next flush sends the child again.
+        # A second flush can commit the parent while this flush waits for its
+        # answer (issue #772). The next flush sends the child again. A parent
+        # that was delivered before this flush can belong to another principal
+        # or store, so there the answer is final.
         frontier = [*retryable, *_entry_ids([
             entry for entry in entries
-            if entry.get("status") in ("committed", "duplicate")])]
+            if entry.get("status") in ("committed", "duplicate")
+        ]).intersection(pending_before)]
         while frontier:
             for child in blocked_children.get(frontier.pop(), ()):
                 if child not in retryable:
@@ -937,6 +941,7 @@ def flush(principal: str, http, env=None,
     if not rows:
         return None
     queue_ids = _entry_ids(all_entries)
+    pending_before = _entry_ids(rows)
     result: Optional[dict[str, Any]] = None
     # A transiently failed child can outlive its committed parent in the
     # pending view. Replay the exact ancestor operations so the hub rebuilds
@@ -1033,7 +1038,8 @@ def flush(principal: str, http, env=None,
                 if isinstance(receipt, Mapping)
                 and receipt.get("status") in ("committed", "duplicate")
                 and isinstance(receipt.get("op_id"), str))
-            mark_receipts(principal, result.get("receipts") or [], env)
+            mark_receipts(principal, result.get("receipts") or [], env,
+                          pending_before=pending_before)
         else:
             break
     return _with_expired_total(principal, env, result, queue_ids)

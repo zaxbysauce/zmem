@@ -693,8 +693,10 @@ actually assigned. An op of an earlier batch is found in `applied_ops` (issue
 - The namespace and capability checks run on the memory that was found.
 - A dependency that is not committed gives `blocked`, and the queue entry is
   retired with that receipt. It stays in the queue in two cases: its dependency
-  waits for a vector, or another flush has committed the dependency since. The
-  next flush sends it again.
+  waits for a vector, or another flush committed the dependency while this flush
+  ran. The next flush sends it again. When the dependency was delivered before
+  this flush began, for example to another store or as another principal, the
+  entry is retired.
 - A dependency that aged out of the queue file does not stop the flush. The hub
   looks for it in `applied_ops`.
 - An op that names another op only in `id_or_dep` does not wait for it. When the
@@ -705,7 +707,8 @@ actually assigned. An op of an earlier batch is found in `applied_ops` (issue
   (seven days unless configured otherwise). A masked target gets `target_missing`.
 - `ops-enqueue --depends-on OP_ID` gives `depends_on`. Use it when `id_or_dep`
   names an op that is not committed yet, so that the new op waits for it. The
-  command does not check whether the ID is known.
+  command answers `pending` and looks in no store. A later flush gives `blocked`
+  for an unknown `--depends-on`, and `target_missing` for an unknown `id_or_dep`.
 - A `depends_on` that is not text, is empty or is not valid UTF-8 (damaged queue
   file) is refused with `invalid_operation`. The engine also refuses an empty one
   from another client, and applies the rest of the batch. The ops that depend on

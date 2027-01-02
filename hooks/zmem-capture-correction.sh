@@ -268,10 +268,12 @@ if _refused:
     print(json.dumps({"additionalContext": "zmem: correction was not captured; the project namespace looks like a credential. Rename the git remote or the folder, or save the text with store.py add --namespace."}))
 elif not _ok:
     print(json.dumps({"additionalContext": "zmem: correction was not captured; retry after queue contention or capacity is resolved."}))
-elif locals().get("_result", {}).get("evicted_id") is not None:
-    print(json.dumps({"additionalContext": "zmem: correction captured; evicted queue item " + str(_result["evicted_id"])}))
-elif _too_large:
-    print(json.dumps({"additionalContext": "zmem: correction is too large to send to the hub; it was kept in the local correction queue."}))
+elif _too_large or locals().get("_result", {}).get("evicted_id") is not None:
+    _note = ("correction is too large to send to the hub; it was kept in the local correction queue"
+             if _too_large else "correction captured")
+    if _result.get("evicted_id") is not None:
+        _note += "; evicted queue item " + str(_result["evicted_id"])
+    print(json.dumps({"additionalContext": "zmem: " + _note}))
 elif os.environ.get("ZMEM_CAPTURE_FEEDBACK", "") == "1":
     _next = "queued for the hub" if locals().get("_sent") else "will be reviewed at closeout"
     print(json.dumps({"additionalContext": "zmem: correction candidate captured (" + _next + ")."}))
