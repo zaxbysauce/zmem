@@ -566,6 +566,59 @@ class DatasetExportTest(_StoreCase):
         _, _, uploaded_tree = client.committed_trees[0]
         self.assertNotIn("held_back.json", uploaded_tree)
 
+    def test_publish_of_an_older_export_stays_importable(self):
+        """Issue #738: an export from before a column was added has checksums
+        without that column, so the published copy must not get it."""
+        pa, pq = ds._import_pyarrow()
+        self.seed_row(SECRET_ID, "project:test", SECRET_CONTENT)
+        self.seed_row(_rid(230), "project:test", "a row of an older export")
+        for number, (gone, held) in enumerate((
+                ((), False), (("path_pattern",), False), (("path_pattern",), True),
+                (("path_pattern", "state_rev"), False))):
+            with self.subTest(gone=gone, held=held):
+                out = self.export(f"older-{number}", "--namespace", "project:test")
+                manifest = self.manifest(out)
+                path = Path(out) / "data" / "memories-000.parquet"
+                schema = pq.read_table(path).schema
+                self.assertEqual(tuple(schema.names), ds.MEMORY_DATASET_COLUMNS)
+                for name in gone:
+                    schema = schema.remove(schema.get_field_index(name))
+                families = ds._read_export_families(
+                    Path(out), manifest["format"], ds.DatasetError)
+                for row in families["memories"]:
+                    for name in gone:
+                        del row[name]
+                revision = ds._compute_snapshot_hash(families, True)
+                for row in families["memories"]:
+                    row["export_snapshot_id"] = revision
+                    row["row_checksum"] = ds.row_checksum(row)
+                pq.write_table(pa.Table.from_pylist(families["memories"], schema=schema),
+                               path)
+                manifest["source_snapshot_hash"] = revision
+                manifest["export_snapshot_id"] = revision
+                with open(os.path.join(out, "manifest.json"), "wb") as fh:
+                    fh.write(ds.canonical_row_bytes(manifest))
+
+                client = fake_dataset_client.FakeDatasetClient(["old"])
+                scanner = FakeSecretScanner(
+                    flag_if_contains=(SECRET_CONTENT,) if held else ())
+                with mock.patch.object(ds, "SecretScanner", lambda: scanner):
+                    storelib.publish_dataset(out, TARGET, yes=True, client=client)
+                _, _, tree = client.committed_trees[0]
+                upload = Path(self.tmp, f"older-upload-{number}")
+                for rel, blob in tree.items():
+                    target = upload.joinpath(*rel.split("/"))
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(blob)
+                published = self.manifest(str(upload))
+                self.assertEqual(
+                    pq.read_table(upload / "data" / "memories-000.parquet").schema.names,
+                    schema.names)
+                result = ds.import_dataset(
+                    str(upload), revision=published["source_snapshot_hash"],
+                    dest_dir=os.path.join(self.tmp, f"older-copy-{number}"))
+                self.assertEqual(result["memories"], 1 if held else 2)
+
     def test_hub_import_accepts_commit_sha_revision(self):
         """F-002 regression: an hf:// source's revision is the repo's
         40-char commit SHA, pinned by reading only that revision from the
