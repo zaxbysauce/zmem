@@ -382,8 +382,8 @@ more, free the key with these steps. Name the namespace each time: without
 when `status` in step 1 shows no queued entry for the key.
 
 1. Run one of these commands, and read the `locator` and the `digest` of the
-   newest journal entry. `status` lists the entries of all namespaces: take the one with your
-   `namespace` and the highest `seq`.
+   newest journal entry. `status` lists the entries of all namespaces: take the
+   one with your `namespace` and the highest `seq`.
    - `knowledge reconcile --target <target> --key <key> --namespace <namespace> --json`
    - `knowledge status --target <target> --key <key> --namespace <namespace> --json`
 2. Run
@@ -423,8 +423,8 @@ refused until another text is published under the key.
 The script changes one journal entry to `quarantined`. It stops with an error
 and changes nothing when a name or the folder is wrong, when the newest entry
 of the key is not the one from step 1, or when that entry has already ended.
-It does not change the store or a note file. Do not edit `journal.json` by hand: the script takes the lock of the
-journal and writes the file in one step.
+It does not change the store or a note file. Do not edit `journal.json` by
+hand: the script takes the lock of the journal and writes the file in one step.
 
 ## Notes that change outside zmem
 
