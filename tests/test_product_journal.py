@@ -414,6 +414,25 @@ def _conflict_during(world: _World) -> None:
     world.publish("taken", V1)
 
 
+def _retry_next_to_a_capture(world: _World) -> None:
+    """Without --json too, a retry that lands says that another capture owns
+    the delivery record."""
+    path = world.path(world.publish("retry-rival", V1))
+    world.capture("retry-rival", V2,
+                  action=["after-create", "edit", str(path), EDIT])
+    os.replace(path, path.with_name("my-edit.md"))
+    other = ["knowledge", "capture", "--target", TARGET, "--key",
+             "retry-rival", "--content", "text of another capture\n", "--json"]
+    reply = world._run([
+        str(world.driver), str(SCRIPTS_DIR),
+        json.dumps(["before-pointer", "rival", other]), "knowledge", "retry",
+        "--target", TARGET, "--key", "retry-rival"])
+    assert reply.code == 0, (reply.out, reply.err[-1500:])
+    assert world.pointer("retry-rival").full_sha256 == _sha(V2)
+    for text in ("belongs to another capture", "next: if the other capture"):
+        assert text in reply.err, reply.err[-1500:]
+
+
 def _conflict_after(world: _World) -> None:
     note = world.publish("after", V1)
     path = world.path(note)
@@ -553,6 +572,7 @@ def test_conflict():
         _conflict_before(world)
         _conflict_during(world)
         _conflict_after(world)
+        _retry_next_to_a_capture(world)
         _all_cases(("mark", lambda: _only_a_mark(world)),
                    ("size", lambda: _oversized_edit(world)))
     finally:

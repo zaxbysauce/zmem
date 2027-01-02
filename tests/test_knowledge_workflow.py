@@ -47,6 +47,7 @@ import threading
 import unittest
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -56,7 +57,8 @@ sys.path.insert(0, str(SCRIPTS_DIR))
 
 from knowledge.config import load_knowledge_config  # noqa: E402
 from knowledge.delivery import KnowledgeDelivery  # noqa: E402
-from knowledge.documents import prepare_document  # noqa: E402
+from knowledge.documents import (  # noqa: E402
+    MAX_CONTENT_BYTES, OversizedError, content_digest, prepare_document)
 from knowledge.journal import JournalError, KnowledgeJournal  # noqa: E402
 from knowledge import workflow  # noqa: E402
 from storelib import knowledge as store_knowledge  # noqa: E402
@@ -1436,6 +1438,121 @@ class WithdrawalWindowTests(unittest.TestCase):
                 if started:
                     self.assertEqual(self._lands(NOTE_V3), 2)
                 self.assertEqual(self._lands(NOTE_V2), 3 if started else 2)
+
+    # -- knowledge retry
+
+    def _quarantined_stake(self):
+        """NOTE_V1 is live, and NOTE_V2 waits for ``knowledge retry``."""
+        def lose_the_race():
+            raise store_knowledge.KnowledgePointerCasError("lost")
+
+        self._fresh()
+        self._save(NOTE_V1)
+        with self._meanwhile("link_pointer", lose_the_race):
+            return self._save(NOTE_V2)
+
+    def test_retry_reports_an_outside_edit_of_its_own_file(self):
+        recorded = NOTE_V2.encode("utf-8")
+        for name, found in (
+                ("oversized", b"x" * (MAX_CONTENT_BYTES + 1)),
+                ("edited", b"typed in an editor\n"),
+                ("line ends", recorded.replace(b"\n", b"\r\n"))):
+            with self.subTest(name):
+                pending = self._quarantined_stake()
+                path = self._note_path(pending)
+                path.write_bytes(found)
+                before = self._records()
+                reply = self._run(workflow.retry)
+                self.assertIs(reply["ok"], False)
+                self.assertEqual(
+                    (reply.get("pointer") or {}).get("status"), "conflict",
+                    reply)
+                self.assertEqual(reply["pointer"]["reason"], "external-edit")
+                digest = self._digest(NOTE_V2)
+                self.assertEqual(reply["conflict"], {
+                    "locator": pending["locator"],
+                    "expected_digest": digest,
+                    "actual_digest": (None if name == "oversized"
+                                      else content_digest(found)),
+                    "pending": {"locator": pending["locator"],
+                                "digest": digest, "version": 2}})
+                self.assertEqual(
+                    reply["next_actions"][-1],
+                    "to keep the pending version: move the edited file to "
+                    "another name, then put the recorded text in its place "
+                    "and run knowledge retry again")
+                # A change of line ends has no text to keep.
+                self.assertEqual(len(reply["next_actions"]),
+                                 1 if name == "line ends" else 2)
+                self.assertEqual(self._records(), before, "a refusal wrote")
+                os.replace(path, path.with_name("my-edit.md"))
+                path.write_bytes(recorded)
+                self.assertTrue(self._run(workflow.retry)["ok"])
+
+    def test_retry_of_an_oversized_note_at_another_kind_of_target(self):
+        """Only a file in a vault can be edited outside zmem."""
+        def too_large(_locator):
+            raise OversizedError("test")
+
+        self._quarantined_stake()
+        with mock.patch.object(
+                workflow, "_require_target",
+                lambda *_args: SimpleNamespace(kind="http")), \
+                mock.patch("knowledge.documents.open_target",
+                           lambda *_args: SimpleNamespace(read=too_large)):
+            reply = self._run(workflow.retry)
+        self.assertIs(reply["ok"], False)
+        self.assertIn("could not be read back", reply["error"])
+        self.assertNotIn("conflict", reply)
+
+    def test_retry_reports_that_another_capture_owns_the_record(self):
+        """Other text can start at any moment: the entry that the retry uses
+        has ended.  The link is live, and the other stake survives."""
+        for stopped_once in (False, True):
+            for window in ("link_pointer", "record_retry"):
+                with self.subTest(stopped_once=stopped_once, window=window):
+                    self._quarantined_stake()
+                    if stopped_once:
+                        link = store_knowledge.link_pointer
+
+                        def stop_after(*args, _link=link, **kwargs):
+                            _link(*args, **kwargs)
+                            raise self._Stop
+
+                        with mock.patch.object(
+                                store_knowledge, "link_pointer",
+                                stop_after), self.assertRaises(self._Stop):
+                            self._run(workflow.retry)
+                    kept = []
+
+                    def event(_kept=kept):
+                        self._stopped_before_link(NOTE_V3)
+                        _kept.append(self._intent())
+
+                    owner = (self.env.journal if window == "record_retry"
+                             else store_knowledge)
+                    event, original = self._once(event), getattr(owner, window)
+
+                    def late(*args, _event=event, _original=original,
+                             **kwargs):
+                        _event()
+                        return _original(*args, **kwargs)
+
+                    with mock.patch.object(owner, window, late):
+                        reply = self._run(workflow.retry)
+                    self.assertEqual(
+                        (reply["ok"], reply["pointer"]["status"],
+                         reply["journal_state"]),
+                        (True, "noop" if stopped_once else "applied",
+                         "applied"), reply)
+                    self.assertEqual(self._live().full_sha256,
+                                     self._digest(NOTE_V2))
+                    self.assertEqual(self._intent(), kept[0],
+                                     "the record was replaced")
+                    self.assertIn("another capture", reply.get("warning", ""))
+                    self.assertEqual(reply["next_actions"], [self.OTHER])
+                    self._follow(self._save(NOTE_V3), NOTE_V3)
+                    self.assertEqual(self._live().version, 3)
 
     def test_moved_pointer_is_not_called_withdrawn(self):
         """A namespace move takes the live row away.  The older withdrawal
