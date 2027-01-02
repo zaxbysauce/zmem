@@ -2366,6 +2366,36 @@ class CaptureDrainTests(unittest.TestCase):
                 self.assertIn("another capture", result["warning"])
                 self.assertTrue(result["next_actions"])
 
+    def test_pending_reply_has_no_state_of_another_text(self):
+        """A repeated text has an ended entry, so other text can be recorded
+        next to it.  The pending reply must not show the state of that one."""
+        env, other = _Env(), prepare_document("notes", "run-notes", NOTE_V2)
+
+        def save(hub):
+            return workflow.capture(
+                target_id="notes", logical_key="run-notes", text=NOTE_V1,
+                mode="remote", config=env.config(), journal=env.journal,
+                delivery=env.delivery, http=hub)
+
+        self.assertEqual(save(_PointerHub())["journal_state"], "applied")
+        mark = env.journal.mark
+
+        def late(**kwargs):
+            env.journal.record_intent(
+                target_id="notes", logical_key="run-notes",
+                locator=other.locator, digest=other.digest,
+                namespace="user:global")
+            return mark(**kwargs)
+
+        with mock.patch.object(env.journal, "mark", late):
+            reply = save(_UnsupportedHub())
+        self.assertEqual(reply["pointer"]["status"], "pending")
+        self.assertIsNone(reply["journal_state"])
+        latest = env.journal.entry_for("notes", "run-notes",
+                                       namespace="user:global")
+        self.assertEqual((latest.digest, latest.state),
+                         (other.digest, "doc_pending"))
+
     def test_stake_taken_during_the_hub_read_refuses(self):
         """#632: another capture stakes before this one does.  Nothing is
         published over it, and this capture can be repeated."""
