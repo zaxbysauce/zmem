@@ -240,6 +240,12 @@ running hooks, not the WSL `bash.exe` shim.
   (`ZMEM_WRITER_LEASE_STALE_SECONDS`) because deleting a merely slow writer's
   lease could let restore overwrite an active store. Wait for that bounded
   fail-safe window rather than lowering it casually.
+- `store.py cutover compare` checks a restore against a manifest of the source
+  (see `docs/FLEET.md`). For PostgreSQL it compares column rights, grant
+  options and row policies in `zmem_passive`. A queued operation with an
+  unknown status blocks. A manifest from an earlier format is refused: write
+  it again with `plan --manifest-out`. `not_checked` in the report names what
+  is not compared.
 - Treat promotion as a reviewed step. `promote --confirm` writes into the host
   skill surfaces and should not be made an unattended background action.
 
