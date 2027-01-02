@@ -178,6 +178,70 @@ diagnostics before store mutations. Remote mode routes store operations to the
 configured backend; it does not make local maintenance commands available
 remotely.
 
+## Path patterns
+
+A memory can name the files that it is about. When a tool is about to change
+such a file, the pre-tool recall delivers the memory, also when its text does
+not match the query. Use it for a rule about a folder or a file type:
+`add --path-pattern 'migrations/**'` or `update --id ID --content TEXT
+--path-pattern '**/*.tsx'`. An update without the option keeps the pattern of
+the old row, and `--clear-path-pattern` removes it. Nothing sets a pattern
+automatically.
+
+The pattern is relative to the project folder: the nearest folder with a `.git`
+entry at or above the project folder of the host, or that folder itself when
+there is none. The pattern must cover the whole path.
+
+| Part | Meaning |
+|---|---|
+| `*` | any text inside one folder or file name |
+| `?` | one character inside one folder or file name |
+| `**` | any number of folders, also none; it must stand alone between two `/` |
+| `**` or `/` at the end | everything below the folder |
+| `\` | the same as `/` |
+
+`*.tsx` is a file in the project folder itself, `**/*.tsx` a file at any depth.
+Other characters have no special meaning, also not `[`, `{`, and `!`. Upper and
+lower case are the same on Windows and different on all other systems. Links
+and `..` in the path of the edited file are resolved first, so a file outside
+the project never matches.
+
+`add` and `update` refuse a pattern that is empty, absolute, longer than 256
+characters, has `..` or a control character, looks like a credential, or matches
+every file (`*`, `**`, `**/*.*`), because a rule for every file is noise (exit 2,
+nothing written). The message does not repeat the pattern.
+
+A match replaces only the relevance check. The row must still pass the
+confidence and trust checks, and it is not delivered when it is superseded,
+expired, `untrusted_web`, from another project, unsafe, or already delivered in
+the session. The token budget stays. At most two rows for each call come from a
+pattern: the highest confidence first, then the newest, then the lowest id.
+
+This works in local mode, for tools that name one `file_path`. In remote mode
+`add` and `update` refuse the options. A keyed automatic capture
+(`--capture-op-id`) refuses `--path-pattern` too.
+
+Two rows with different patterns are never merged by `update`, `consolidate`,
+`ingest-jsonl`, or `promote-store`; a row without a pattern differs from a row
+with one. `add` is the exception, because it does not replace a row of its own
+and a repeated capture must not store a copy each time. When `add` finds an
+equal memory, it does not apply the supplied pattern: that memory stays as it
+is, with its own pattern or with none. The command prints a note, and `--json`
+has a `path_pattern_not_applied` warning. `get --json` shows `path_pattern`;
+`search --json` and `recall --json` show it on rows that have one. A bounded `recall` (`--max-response-bytes`, `--max-total-rows`,
+`--max-render-tokens`, `--ids-only`, `--cursor`) does not show it.
+
+`export-jsonl` writes a pattern as its own `memory_path_pattern` record, and
+`ingest-jsonl` gives it to a row that the file adds. A row that is already in
+the store keeps its own pattern, and a file without the record clears nothing.
+With `--trust untrusted-peer` no row gets a pattern, because a match skips the
+relevance check. `import-dataset`, `promote-store` and `import-store.py` copy
+the patterns of their source, like its confidence and trust, so use them only
+with a source that you trust.
+An older client reports the record as a malformed line, and with `--strict` it
+refuses the file. `export-dataset` uses dataset version 2 when a row has a
+pattern, which an older `import-dataset` refuses.
+
 ## Operator actions
 
 `store.py fts-maintenance --preview --json` reports FTS size, free-page,

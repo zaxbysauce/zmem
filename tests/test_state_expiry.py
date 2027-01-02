@@ -225,9 +225,10 @@ class StateSchemaTest(_StoreCase):
         # v16 (#175): SUPPORTED advanced 15 -> 16 (entity kinds v2); the
         # forward ceiling deliberately stayed 15.
         # v18 adds event occurrence; v20 adds state_rev and deliberately makes
-        # the forward ceiling match SUPPORTED: older writers must refuse.
-        self.assertEqual(SUPPORTED_SCHEMA_VERSION, 20)
-        self.assertEqual(FORWARD_COMPAT_SCHEMA_VERSION, 20)
+        # the forward ceiling match SUPPORTED: older writers must refuse. v21
+        # (path_pattern) does the same.
+        self.assertEqual(SUPPORTED_SCHEMA_VERSION, 21)
+        self.assertEqual(FORWARD_COMPAT_SCHEMA_VERSION, 21)
         self.assertIn("state", ALLOWED_TYPES)
         tabs = [r[0] for r in self.conn.execute(
             "SELECT name FROM sqlite_master WHERE type='table'")]
@@ -259,8 +260,8 @@ class StateSchemaTest(_StoreCase):
             "PRAGMA table_info(memory)")]
         # (cid, name, type, notnull, dflt_value, pk)
         self.assertEqual([r[1] for r in rows],
-                         v14_memory_columns[:24] + ["state_rev"] + v14_memory_columns[24:],
-                         "v20 adds only the state_rev column to the memory table")
+                         v14_memory_columns[:24] + ["state_rev", "path_pattern"] + v14_memory_columns[24:],
+                         "v20 adds only state_rev and v21 only path_pattern")
         self.assertTrue(all(isinstance(r[5], int) for r in rows),
                         "pk positions must remain integers")
         # type / content are still the write-critical NOT NULL columns.

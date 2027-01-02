@@ -339,9 +339,11 @@ def test_diff():
         source = case.store("source", 9)
         case.change(
             source,
-            ("INSERT INTO applied_ops VALUES ('op-old', ?, 'committed', ?, ?)",
+            ("INSERT INTO applied_ops(op_id, principal, status, canonical_id, "
+             "applied_at) VALUES ('op-old', ?, 'committed', ?, ?)",
              (PRIVATE, _id(1), BEFORE)),
-            ("INSERT INTO applied_ops VALUES ('op-new', ?, 'committed', ?, ?)",
+            ("INSERT INTO applied_ops(op_id, principal, status, canonical_id, "
+             "applied_at) VALUES ('op-new', ?, 'committed', ?, ?)",
              (PRIVATE, _id(1), AFTER)),
             ("INSERT INTO memory_link VALUES (?, ?, 'related', 0.5, ?)",
              (_id(6), _id(7), BEFORE)))
@@ -510,8 +512,8 @@ def test_decision():
         newer = case.root / "newer.json"
         newer.write_text(json.dumps(other), encoding="utf-8")
         _blocked("source_manifest_unsupported", using=newer)
-        for name, version, expected in (("old", 19, "schema_not_current"),
-                                        ("new", 21, "schema_unsupported")):
+        for name, version, expected in (("old", 20, "schema_not_current"),
+                                        ("new", 22, "schema_unsupported")):
             _blocked(expected, candidate=case.copy(
                 source, name, f"UPDATE meta SET value='{version}' WHERE key='schema_version'"))
         case.services.write_text(json.dumps({

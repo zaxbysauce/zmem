@@ -73,7 +73,8 @@ class PreviewVectorSnapshotTest(unittest.TestCase):
             "CREATE TABLE memory (id TEXT PRIMARY KEY, namespace TEXT, content TEXT, "
             "tags TEXT, type TEXT, confidence REAL, signal TEXT, retrieval_count INT, "
             "surfaced_count INT, embedding BLOB, embedding_model TEXT, ingestion_ts TEXT, "
-            "taint TEXT, source_ref TEXT, superseded_at TEXT)"
+            "taint TEXT, source_ref TEXT, superseded_at TEXT, "
+            "path_pattern TEXT NOT NULL DEFAULT '')"
         )
         cohort = ("seed", "active", "superseded", "rekeyed", "index-replaced", "body-reembedded")
         embedding = struct.pack("<2f", 1.0, 0.0)

@@ -3429,12 +3429,13 @@ class DatasetAuthorityParityTest(unittest.TestCase):
             f"{sorted(jsonl_fields - dataset_fields)}")
         # The dataset carries exactly the fields the JSONL omits for
         # portability: source_hash + retrieval telemetry (both stay in the
-        # live store and are exported by the dataset layer only).
+        # live store and are exported by the dataset layer only). A path
+        # pattern is a JSONL record of its own (issue #738).
         self.assertEqual(
             sorted(dataset_fields - jsonl_fields),
             sorted(set(observed["governance"]) | set(observed["identity"])
                    | {"source_hash", "retrieval_count", "surfaced_count",
-                      "last_retrieved", "last_surfaced"}))
+                      "last_retrieved", "last_surfaced", "path_pattern"}))
 
 
 _DATASET_FIELD_PROBE = """

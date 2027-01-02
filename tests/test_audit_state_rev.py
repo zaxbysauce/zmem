@@ -23,7 +23,7 @@ throwaway child-process store; the revision is read back from
   (d) NO BUMP FOR NON-STATE WRITES -- a recall (read-only telemetry:
       ``retrieval_count``) and a namespace rekey do NOT move ``state_rev``.
   (e) MIGRATION -- a pre-migration (v19) store opened by the current client
-      gets ``state_rev = 0`` on every row and the schema stamp 20; reopening
+      gets ``state_rev = 0`` on every row and the schema stamp 21; reopening
       changes nothing further.
   (f) AN OLDER CLIENT REFUSES THE NEW STORE -- a client one version behind
       the current one refuses to write the current store and names the
@@ -389,7 +389,7 @@ class _StateRevCase(unittest.TestCase):
         self.assertEqual(self._stamp(tmp), "19", "AC24 (e): precondition -- the store must be v19-shaped before the current client opens it; the stamp is %r" % (self._stamp(tmp),))
         r = self._run(tmp, "init")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(self._stamp(tmp), "20", "AC24 (e): opening a pre-migration store must set the schema stamp to 20; the stamp is %r" % (self._stamp(tmp),))
+        self.assertEqual(self._stamp(tmp), "21", "AC24 (e): opening a pre-migration store must set the schema stamp to 21; the stamp is %r" % (self._stamp(tmp),))
         rows = self._export_rows(tmp)
         self.assertIsNotNone(rows.get(rid), "AC24 (e): the migrated store must still hold its row")
         self.assertEqual(rows[rid].get("state_rev"), 0, "AC24 (e): every row of a pre-migration store must come back with state_rev = 0; the export carries %r" % (rows[rid].get("state_rev"),))
@@ -397,7 +397,7 @@ class _StateRevCase(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         again = self._export_rows(tmp)
         self.assertEqual(again[rid].get("state_rev"), 0, "AC24 (e): reopening a migrated store must change nothing further; the export carries %r" % (again[rid].get("state_rev"),))
-        self.assertEqual(self._stamp(tmp), "20", "AC24 (e): reopening a migrated store must leave the stamp at 20; the stamp is %r" % (self._stamp(tmp),))
+        self.assertEqual(self._stamp(tmp), "21", "AC24 (e): reopening a migrated store must leave the stamp at 21; the stamp is %r" % (self._stamp(tmp),))
 
     # -- (f) an older client refuses the new store -------------------------
     def test_revision_stamp_wins_older_client_refuses_the_new_store(self):

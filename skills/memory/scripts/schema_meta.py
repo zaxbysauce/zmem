@@ -270,7 +270,11 @@ def normalize_content(s: str) -> str:
 # raises only its FORWARD keeps working with a one-time NOTICE, while every
 # deployed client still on FORWARD 15 refuses the migrated store until it is
 # updated — see the CHANGELOG operator note.
-SUPPORTED_SCHEMA_VERSION = 20
+# v21 (issue #738) adds memory.path_pattern and applied_ops.changed. An older
+# client that writes would lose a pattern on update, export and import, so the
+# deployed clients must refuse a v21 store; only a maintenance release that
+# keeps the column may raise its FORWARD ceiling.
+SUPPORTED_SCHEMA_VERSION = 21
 
 # Forward-compat window (issue #65 follow-up): a client refuses a store whose
 # schema_version exceeds its SUPPORTED_SCHEMA_VERSION. For ADDITIVE-ONLY bumps
@@ -285,7 +289,7 @@ SUPPORTED_SCHEMA_VERSION = 20
 # v20 adds a defaulted memory column and trigger. A maintenance client must
 # independently verify its own SQL before raising its ceiling; deployed v19
 # clients still refuse v20 stores.
-FORWARD_COMPAT_SCHEMA_VERSION = 20
+FORWARD_COMPAT_SCHEMA_VERSION = 21
 # (PR #385 review F-1, 2026-10-18) held FORWARD at 15 across the v17 bump
 # because that bump was STAMP-ONLY, not additive: there was nothing an older
 # client could safely do with a v17 store, so it had to refuse loudly. This

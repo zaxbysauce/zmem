@@ -469,10 +469,10 @@ class CharacterizationTests(unittest.TestCase):
              "superseded_at", "ingestion_ts", "retrieval_count", "last_retrieved",
              "surfaced_count", "last_surfaced", "merged_from", "content_norm",
              "valid_until", "update_of", "taint", "trust_score", "applied_count",
-             "violated_count", "state_rev", "embedding", "embedding_model",
-             "embedded_at", "consolidated_at", "supersede_reason"],
+             "violated_count", "state_rev", "path_pattern", "embedding",
+             "embedding_model", "embedded_at", "consolidated_at", "supersede_reason"],
             "v15 must not add/drop/reorder/rename a memory column (AC1), apart "
-            "from the sanctioned additive v20 state_rev column")
+            "from the sanctioned v20 state_rev and v21 path_pattern columns")
         # cid, name, type, notnull, dflt_value, pk -- pin the whole shape.
         # #318: the DEFAULT column (dflt_value) joins the pin — the #173
         # contract's Tests item 4 prescribes names, types, not-null flags,
@@ -492,7 +492,7 @@ class CharacterizationTests(unittest.TestCase):
              ('TEXT', 1, "''", 0), ('TEXT', 1, "''", 0),
              ('TEXT', 1, "'trusted_internal'", 0), ('REAL', 1, '1.0', 0),
              ('INTEGER', 1, '0', 0), ('INTEGER', 1, '0', 0),
-             ('INTEGER', 1, '0', 0),
+             ('INTEGER', 1, '0', 0), ('TEXT', 1, "''", 0),
              ('BLOB', 0, None, 0), ('TEXT', 0, "''", 0),
              ('TEXT', 0, None, 0), ('TEXT', 0, None, 0),
              ('TEXT', 0, "''", 0)],

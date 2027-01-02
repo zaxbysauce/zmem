@@ -9,6 +9,12 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Features
 
+- **A memory can belong to files**
+  ([#738](https://github.com/zaxbysauce/zmem/issues/738)). Give `add` or `update` the option
+  `--path-pattern`, for example `src/**/*.tsx`. Before an agent edits a file that
+  matches, the local pre-tool hook shows at most two of these memories, each once
+  per session. Remote mode refuses the option.
+
 - `knowledge capture` and `knowledge retry` report a conflict when a local
   Markdown note was edited outside zmem. They keep the edited file and do not
   move the pointer. A repeat without a change writes nothing. The new command
@@ -88,6 +94,10 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
     An edited file above 4 MiB is reported as a conflict.
   - The companion guide tells you how to free a key when the text of a stopped
     publication is lost.
+
+- **A repeated queued operation returns its first result**
+  ([#768](https://github.com/zaxbysauce/zmem/issues/768)). When a renewal is sent again,
+  it reports a failed procedure retirement again and does not lose it.
 
 - **`store.py cutover compare` finds more differences** (issue #772).
   - For PostgreSQL it compares column rights, grant options and row policies.
@@ -281,6 +291,15 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   file refuses with the documented rc 2 JSON report instead of a traceback.
 - Give dispatched DeepSeek reconnect writes a bounded response window and
   preserve live prefetch after a successful flush ([#647](https://github.com/zaxbysauce/zmem/issues/647)).
+
+### Compatibility
+
+- **Store schema 21**
+  ([#738](https://github.com/zaxbysauce/zmem/issues/738)). Update all ZMem clients
+  that share a store before the first new client opens it. That client upgrades
+  the store, and older clients then refuse it. Make the backup with the older
+  version, before the first new client opens the store. To go back, follow the
+  steps in [CUTOVER.md](CUTOVER.md).
 
 ## [0.176.1](https://github.com/zaxbysauce/zmem/compare/v0.176.0...v0.176.1) (2026-12-29)
 

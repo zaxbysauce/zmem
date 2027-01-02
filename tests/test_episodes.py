@@ -91,8 +91,8 @@ class EpisodeIsolationTest(unittest.TestCase):
         self._init()
         self.assertEqual(self._schema_version(), str(SUPPORTED_SCHEMA_VERSION))
         # v16 (#175): entity kinds v2 — the constrained-table rebuild release.
-        # v20: state_rev requires an upgrade-required schema bump.
-        self.assertEqual(SUPPORTED_SCHEMA_VERSION, 20)
+        # v20: state_rev, v21: path_pattern; each is an upgrade-required bump.
+        self.assertEqual(SUPPORTED_SCHEMA_VERSION, 21)
         conn = sqlite3.connect(self.store)
         try:
             names = {r[0] for r in conn.execute(

@@ -781,10 +781,11 @@ class SchemaInvariantTest(unittest.TestCase):
             # FORWARD deliberately stays 15 — the rebuild is not additive.
             # v20 adds state_rev and its database trigger; older writers must
             # refuse because they cannot maintain the revision invariant.
-            self.assertEqual(schema_meta.SUPPORTED_SCHEMA_VERSION, 20)
-            self.assertEqual(schema_meta.FORWARD_COMPAT_SCHEMA_VERSION, 20)
-            self.assertEqual(schema.SUPPORTED_SCHEMA_VERSION, 20)
-            self.assertEqual(schema.FORWARD_COMPAT_SCHEMA_VERSION, 20)
+            # v21 adds path_pattern, which an older writer would lose.
+            self.assertEqual(schema_meta.SUPPORTED_SCHEMA_VERSION, 21)
+            self.assertEqual(schema_meta.FORWARD_COMPAT_SCHEMA_VERSION, 21)
+            self.assertEqual(schema.SUPPORTED_SCHEMA_VERSION, 21)
+            self.assertEqual(schema.FORWARD_COMPAT_SCHEMA_VERSION, 21)
 
 
 class CliEvidenceAssociationTest(unittest.TestCase):
