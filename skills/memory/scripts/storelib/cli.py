@@ -1263,6 +1263,12 @@ def _cmd_knowledge(args) -> int:
                     print(f"[zmem] knowledge retry: {pointer.get('status')} "
                           f"version {pointer.get('version')} at row "
                           f"{pointer.get('row_id')}", file=sys.stderr)
+                    if result.get("warning"):
+                        print(f"[zmem] knowledge: {result['warning']}",
+                              file=sys.stderr)
+                    for action in result.get("next_actions") or ():
+                        print(f"[zmem] knowledge: next: {action}",
+                              file=sys.stderr)
                 return _emit(result, exit_code=0)
             # Typed retry refusals are reported outcomes, not usage
             # errors: exit 1 with the JSON envelope; human mode gets the

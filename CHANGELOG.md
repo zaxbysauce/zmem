@@ -90,6 +90,20 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
+- **Withdrawn notes stay withdrawn, and note captures at the same time are
+  safe** (issue #772).
+  - A note version that a secret rescan withdrew stays withdrawn, also after
+    newer text was published. A local `knowledge capture` or `knowledge retry`
+    reports `retired` and no longer links it again. This holds in the store and
+    the namespace of the withdrawn row, until that row is purged.
+  - Local captures at the same time no longer replace each other's delivery
+    record or a pointer that was just restored. Two captures of the same text
+    both succeed. The reply names the steps when another capture is in the way.
+  - A note file that only gained or lost a byte order mark does not count as new text.
+    An edited file above 4 MiB is reported as a conflict.
+  - The companion guide tells you how to free a key when the text of a stopped
+    publication is lost.
+
 - **The queue of remote writes loses fewer writes and does not get stuck** ([#772](https://github.com/zaxbysauce/zmem/issues/772)):
   - A write that is too large for one request to the hub is refused before it is queued, and the command or hook says so. A write of almost 4 MiB that does fit is now sent.
   - `ops-enqueue --depends-on OP_ID` makes an operation wait for its parent. A later flush refuses it when the hub does not know that ID.

@@ -496,7 +496,9 @@ the records. Exit codes: 0 for a preview or a restored pointer,
 
 `knowledge capture` and `knowledge retry` report `pointer.status` `conflict`
 with a `conflict` object and `next_actions` when the current note file was
-edited outside zmem. See
+edited outside zmem. `actual_digest` is null when the edited file is above the
+size limit. `pointer.status` `retired` means that a secret rescan withdrew this
+text; `reconcile` can restore the newest withdrawal only. See
 [the companion guide](../../../docs/KNOWLEDGE-COMPANION.md#notes-that-change-outside-zmem).
 
 ## Knowledge batch read

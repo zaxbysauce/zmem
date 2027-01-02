@@ -372,6 +372,60 @@ refusal / 3 remote-pending), and publishing NEW content (different
 digest) records a fresh intent normally. The quarantined history is
 always retained for inspection via `knowledge status`.
 
+### When the text of a stopped publication is lost
+
+A publication that stopped keeps its key until the same text is captured again.
+`knowledge reconcile` then reports `interrupted`. If nobody has the text any
+more, free the key with these steps. Name the namespace each time: without
+`--namespace`, a command uses `user:global`. In the remote profile,
+`reconcile` is not available: run `knowledge flush` first, and continue only
+when `status` in step 1 shows no queued entry for the key.
+
+1. Run one of these commands, and read the `locator` and the `digest` of the
+   newest journal entry. `status` lists the entries of all namespaces: take the
+   one with your `namespace` and the highest `seq`.
+   - `knowledge reconcile --target <target> --key <key> --namespace <namespace> --json`
+   - `knowledge status --target <target> --key <key> --namespace <namespace> --json`
+2. Run
+   `knowledge read --target <target> --key <key> --namespace <namespace> --locator <locator>`.
+   If it prints the note, capture that text again in the same namespace. The
+   publication is then complete, and you can stop here.
+3. Stop every other zmem command that uses this store.
+4. Save this text as a Python file, replace each name in angle brackets, and
+   run it with the interpreter that runs `store.py`. `<scripts-dir>` is the
+   folder of `store.py`. `<store-dir>` is the folder that holds the
+   `knowledge` folder with `journal.json`.
+
+```python
+import sys
+sys.path.insert(0, r"<scripts-dir>")
+from knowledge.journal import KnowledgeJournal, journal_path_for_store
+
+note = {"target_id": "<target>", "logical_key": "<key>",
+        "namespace": "<namespace>"}
+path = journal_path_for_store(r"<store-dir>")
+if not path.is_file():
+    sys.exit(f"no journal file at {path}: check the store folder")
+journal = KnowledgeJournal(path)
+entry = journal.entry_for(**note)
+if entry is None:
+    sys.exit(f"no journal entry for {note}: check the three names")
+if entry.digest != "<digest>":
+    sys.exit("the newest entry is for another text: start again at step 1")
+journal.mark(**note, digest="<digest>", state="quarantined")
+```
+
+5. Capture a new text under the key, in the same namespace.
+
+If the lost text turns up after step 4, its capture and `knowledge retry` are
+refused until another text is published under the key.
+
+The script changes one journal entry to `quarantined`. It stops with an error
+and changes nothing when a name or the folder is wrong, when the newest entry
+of the key is not the one from step 1, or when that entry has already ended.
+It does not change the store or a note file. Do not edit `journal.json` by
+hand: the script takes the lock of the journal and writes the file in one step.
+
 ## Notes that change outside zmem
 
 This section applies to the local profile. Edit comparison applies to
@@ -388,8 +442,9 @@ the second comparison too.
 | Unchanged, same text, same pointer row and version as recorded | `noop` with `"unchanged": true`; nothing is written |
 | Unchanged, new text | The new version is published |
 | Edited, and the new text is the edited text | The new version is published |
-| Edited, only line ends differ, new text | The new version is published |
+| Edited, only line ends changed or a byte order mark was added or removed, new text | The new version is published |
 | Edited in any other way | `pointer.status` is `conflict`, exit 1. The pointer does not move |
+| Edited, and larger than 4 MiB | The same conflict, with `actual_digest` null. The file must be shortened before its text can be captured |
 | Absent (deleted or renamed) | The publication continues; `previous_note` is `absent` |
 | Cannot be checked | Refusal, exit 2. It is never reported as absent |
 
@@ -397,14 +452,25 @@ A conflict reply has `conflict` (the locator, the expected and the actual
 digest, and the `pending` version) and `next_actions`. It has no note text.
 `doc_published` tells whether the pending file is already in the vault.
 
+The size limit is 4,194,304 bytes, and a byte order mark counts. So a note of
+exactly that size is larger than the limit when an editor adds a mark to it.
+
 An edit in the short time between the last comparison and the pointer commit
 stays in the file, but that capture does not report it. `knowledge check
 --locator` and the file itself still show it.
 
-When another capture of the same note starts during a remote capture, the
-delivery record belongs to that one. The remote capture leaves the record as it
+When a capture of other text for the same note starts during a capture, the
+delivery record belongs to that one. The first capture leaves the record as it
 is, reports the true state of its own pointer, and adds a `warning` and
-`next_actions`.
+`next_actions`. `journal_state` is the state of the captured text. It is null
+when the newest journal entry is for another text. Two local captures of the
+same text at the same time both succeed: one links the version, and the other
+one reports `noop`. When the pointer was withdrawn or restored
+between their starts, one of them can stop and ask you to repeat it. It does
+not change the records of the other one. A local `knowledge retry` that lands
+adds the same `warning` and `next_actions` when a capture of other text owns
+the delivery record. Its `journal_state` stays `applied`: it is the state of the
+entry that the retry wrote.
 
 `knowledge reconcile` names the state of one note. It writes nothing without
 `--confirm`:
@@ -432,9 +498,26 @@ file is not touched. New text for a retired key is published with the next
 version number; an unfinished journal entry of the retired text is then
 quarantined and does not block it.
 
-This rule holds for the newest withdrawn version of a key only. When a newer
-version was published after it, a capture of the older withdrawn text links it
-again, without a token. The text must still pass the content screen of today.
+This rule holds for every withdrawn version of a key, also when other text was
+published after it. Only the newest withdrawal can be restored, and only while
+no pointer is live. A capture of an older withdrawn text reports `retired` and
+writes no file, and there is no token for it. To publish that content again,
+capture a changed text. A version that was restored with a token is not
+withdrawn any more.
+
+The record of a withdrawal is the retired pointer row, in its store and its
+namespace. After these steps the withdrawal is not known any more, and a
+capture publishes the old text again as an ordinary text:
+
+- **A namespace move.** It moves live rows only, so the withdrawal stays in the
+  old namespace.
+- **An export and an import into another store.** Each imported pointer row is
+  marked as not verified, and such a row does not count as a withdrawal.
+- **`purge` of the retired row.** It deletes the row.
+
+When a pointer is restored while a capture of new text runs, the restored
+pointer stays. The capture ends with `cas_stale`, and `knowledge retry` cannot
+land it. Capture the text of the live version once, then the new text.
 
 The link transaction checks once more for a withdrawal that the local `capture`,
 `knowledge retry` or the restore did not see. The same text then gets the
@@ -871,8 +954,9 @@ ships: a completed namespace move never silently rewrites them.
 The ruling stays in force for orphaned pointers. In the local profile, a capture
 of the same content links them again. In the remote profile, it can still get
 `cas_stale`, when the delivery sidecar of that host names the dead row as the
-predecessor. Only the newest withdrawn version of a key (#632, secret rescan,
-local profile) needs the token of `knowledge reconcile`
+predecessor. A version that a secret rescan withdrew (#632, local profile) is
+not linked again by a capture: the newest one needs the token of `knowledge
+reconcile`, and an older one stays withdrawn
 ([Notes that change outside zmem](#notes-that-change-outside-zmem)).
 
 ## The server-side publication contract (kb-http targets)

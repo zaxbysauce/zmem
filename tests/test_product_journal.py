@@ -29,6 +29,7 @@ import _store_guard  # noqa: F401,E402  (issue #244 isolation guard)
 
 import hashlib
 import json
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -413,6 +414,25 @@ def _conflict_during(world: _World) -> None:
     world.publish("taken", V1)
 
 
+def _retry_next_to_a_capture(world: _World) -> None:
+    """Without --json too, a retry that lands says that another capture owns
+    the delivery record."""
+    path = world.path(world.publish("retry-rival", V1))
+    world.capture("retry-rival", V2,
+                  action=["after-create", "edit", str(path), EDIT])
+    os.replace(path, path.with_name("my-edit.md"))
+    other = ["knowledge", "capture", "--target", TARGET, "--key",
+             "retry-rival", "--content", "text of another capture\n", "--json"]
+    reply = world._run([
+        str(world.driver), str(SCRIPTS_DIR),
+        json.dumps(["before-pointer", "rival", other]), "knowledge", "retry",
+        "--target", TARGET, "--key", "retry-rival"])
+    assert reply.code == 0, (reply.out, reply.err[-1500:])
+    assert world.pointer("retry-rival").full_sha256 == _sha(V2)
+    for text in ("belongs to another capture", "next: if the other capture"):
+        assert text in reply.err, reply.err[-1500:]
+
+
 def _conflict_after(world: _World) -> None:
     note = world.publish("after", V1)
     path = world.path(note)
@@ -468,12 +488,93 @@ def _conflict_after(world: _World) -> None:
     assert world.records() == before
 
 
+BOM = "\ufeff"
+
+
+def _only_a_mark(world: _World) -> None:
+    """A save that only adds or removes a byte order mark has no new text.
+    The same holds for a save that only changes line ends."""
+    for number, (recorded, same) in enumerate((
+            (V1, BOM + V1), (V1, V1.replace("\n", "\r\n")),
+            (V1, BOM + V1.replace("\n", "\r\n")),
+            (BOM + V1, V1), (BOM + V1, V1.replace("\n", "\r\n")))):
+        key = "mark-%d" % number
+        note = world.publish(key, recorded)
+        world.path(note).write_bytes(same.encode("utf-8"))
+        report = world.state(key)
+        assert (report["state"], report["note"]) == ("edited", "edited")
+        before = world.records()
+        reply = world.capture(key, recorded)
+        _assert_conflict(reply, note=note, expected=recorded, found=same,
+                         pending=recorded, version=1, published=False)
+        assert world.records() == before, "a refusal wrote something"
+        for actions in (report["next_actions"], reply.body["next_actions"]):
+            assert len(actions) == 1 and "to keep the edit" not in actions[0]
+        assert world.publish(key, V2, "advanced")["version"] == 2
+
+    # With a real edit too, the text can be captured with or without it.
+    for number, (saved, text) in enumerate((
+            (BOM + EDIT, BOM + EDIT), (BOM + EDIT, EDIT),
+            (EDIT, BOM + EDIT))):
+        key = "mark-edit-%d" % number
+        note = world.publish(key, V1)
+        world.path(note).write_bytes(saved.encode("utf-8"))
+        before = world.records()
+        assert world.capture(key, V2).code == 1
+        assert world.records() == before, "a refusal wrote something"
+        assert world.publish(key, text, "advanced")["version"] == 2
+
+
+def _oversized_edit(world: _World) -> None:
+    """An edited file above the size limit is an edit, not a failed check."""
+    big = b"x" * (4 * 1024 * 1024 + 1)
+
+    def refused(reply: _Reply, locator: str, pending: str,
+                open_entry: bool = False) -> None:
+        assert reply.code == 1, (reply.code, reply.out, reply.err[-1500:])
+        body = reply.body
+        assert body["pointer"]["status"] == "conflict", body["pointer"]
+        assert "larger than" in body["pointer"]["detail"]
+        assert body["conflict"]["locator"] == locator
+        assert body["conflict"]["actual_digest"] is None
+        assert body["conflict"]["pending"]["digest"] == _sha(pending)
+        # An unfinished publication must end before other text is captured.
+        assert ("shorten" in body["next_actions"][0]) is not open_entry, body
+
+    note = world.publish("big", V1)
+    path = world.path(note)
+    path.write_bytes(big)
+    before = world.records()
+    for text in (V1, V2):
+        refused(world.capture("big", text), note["locator"], text)
+    report = world.state("big")
+    assert (report["state"], report["note"]) == ("edited", "edited")
+    assert report["pointer"]["actual_digest"] is None
+    assert "shorten" in report["next_actions"][0]
+    assert world.knowledge("check", "big").code == 2
+    assert world.records() == before
+    path.write_bytes(EDIT.encode("utf-8"))
+    assert world.publish("big", EDIT, "advanced")["version"] == 2
+
+    # The file is in the place of a version that is not published yet.
+    name = world.publish("big-probe", V1)["locator"].split("/")[-1]
+    path = world.vault / "big-taken" / name
+    path.parent.mkdir()
+    path.write_bytes(big)
+    refused(world.capture("big-taken", V1), "big-taken/" + name, V1, True)
+    os.replace(path, path.with_name("my-edit.md"))
+    world.publish("big-taken", V1)
+
+
 def test_conflict():
     world = _World()
     try:
         _conflict_before(world)
         _conflict_during(world)
         _conflict_after(world)
+        _retry_next_to_a_capture(world)
+        _all_cases(("mark", lambda: _only_a_mark(world)),
+                   ("size", lambda: _oversized_edit(world)))
     finally:
         world.close()
 
@@ -899,6 +1000,120 @@ def _retired_meanwhile(world: _World) -> None:
     assert world.pointer(key).full_sha256 == _sha(V2)
 
 
+def _older_version(world: _World) -> None:
+    """Two versions were withdrawn.  The older one stays withdrawn, and the
+    newer one can still be restored."""
+    key = "older"
+    world.publish(key, V1)
+    world.retire(key)
+    assert world.publish(key, V2)["version"] == 2
+    world.retire(key)
+    before = world.records()
+    reply = world.capture(key, V1)
+    assert world.pointer(key) is None, "an older withdrawn text is live"
+    assert reply.code == 1, (reply.code, reply.out)
+    assert reply.body["pointer"]["status"] == "retired", reply.body
+    assert "reconcile" not in reply.body["next_actions"][0]
+    assert world.records() == before
+    token = world.state(key)["confirm"]
+    assert world.knowledge("reconcile", key, "--confirm", token).code == 0
+    assert world.pointer(key).full_sha256 == _sha(V2)
+    assert world.publish(key, EDIT, "advanced")["version"] == 3
+
+
+def _guide_steps() -> str:
+    guide = (REPO_ROOT / "docs" / "KNOWLEDGE-COMPANION.md").read_text(
+        encoding="utf-8")
+    heading = "### When the text of a stopped publication is lost\n"
+    assert heading in guide, "the guide has no steps"
+    return guide.split(heading)[1].split("\n## ")[0]
+
+
+def _steps_name_the_namespace(_world: _World) -> None:
+    """Without the option these commands look at ``user:global``."""
+    commands = [" ".join(text.split()) for text in re.findall(
+        r"`(knowledge (?:status|reconcile|read)\s[^`]+)`", _guide_steps())]
+    assert {c.split()[1] for c in commands} == {"status", "reconcile", "read"}
+    for command in commands:
+        assert "--namespace <namespace>" in command, command
+
+
+def _documented_steps(world: _World, key: str, *, store_dir=None,
+                      namespace: str = NAMESPACE, digest=None) -> _Reply:
+    """Run the snippet of the companion guide as it is printed there.  Its
+    first step reads the digest from the preview."""
+    digest = digest or world.state(key)["journal"]["digest"]
+    code = _guide_steps().split("```python\n")[1].split("```")[0]
+    for name, value in (("<scripts-dir>", str(SCRIPTS_DIR)),
+                        ("<store-dir>", str(store_dir or world.root)),
+                        ("<target>", TARGET), ("<key>", key),
+                        ("<namespace>", namespace), ("<digest>", digest)):
+        assert name in code, name
+        code = code.replace(name, value)
+    script = world.root / "free_key.py"
+    script.write_text(code, encoding="utf-8")
+    return world._run([str(script)])
+
+
+def _wrong_names(world: _World) -> None:
+    """A wrong name or folder: a clear sentence, and nothing is written."""
+    key = "lost-wrong"
+    assert world.capture(
+        key, V1, action=["before-create", "stop"]).code == DRIVER_STOP
+    empty = world.root / "other"
+    empty.mkdir()
+    before = world.snapshot()
+    failures = []
+    for wrong, said in (({"namespace": "project:other"}, "no journal entry"),
+                        ({"digest": _sha(V2)}, "for another text"),
+                        ({"store_dir": empty}, "no journal file")):
+        reply = _documented_steps(world, key, **wrong)
+        (world.root / "free_key.py").unlink()
+        if (reply.code != 1 or said not in reply.err
+                or "Traceback" in reply.err):
+            failures.append("%s: %s" % (said, reply.err.strip()[-90:]))
+        if world.snapshot() != before or list(empty.iterdir()):
+            failures.append("%s: something was written" % said)
+    assert not failures, failures
+
+
+def _lost_text(world: _World) -> None:
+    """A publication stopped and nobody has its text."""
+    key = "lost"
+    assert world.capture(
+        key, V1, action=["before-create", "stop"]).code == DRIVER_STOP
+    assert world.capture(key, V2).code == 2, "the key was not blocked"
+    report = world.state(key)
+    assert report["state"] == "interrupted"
+    assert "text is lost" in report["next_actions"][-1]
+    # The file is not there, so the text cannot be read back.
+    locator = report["journal"]["locator"]
+    assert world.knowledge("read", key, "--locator", locator).code == 2
+    freed = _documented_steps(world, key)
+    assert freed.code == 0, freed.err[-1500:]
+    assert world.journal(key)[-1][1:] == ("quarantined", _sha(V1))
+    # The lost text turns up: it has to wait for another text.
+    assert world.capture(key, V1).code == 2
+    assert world.knowledge("retry", key).code == 1
+    world.publish(key, V2)
+    assert world.state(key)["state"] == "current"
+    # A second run changes nothing: the newest entry is complete.
+    before = world.records()
+    assert _documented_steps(world, key).code != 0
+    assert world.records() == before
+    world.publish(key, V1, "advanced")
+
+    # The file is there: its text completes the stopped publication.
+    key = "lost-not"
+    assert world.capture(
+        key, V1, action=["before-pointer", "stop"]).code == DRIVER_STOP
+    locator = world.state(key)["journal"]["locator"]
+    found = world.knowledge("read", key, "--locator", locator)
+    assert found.code == 0, (found.out, found.err[-1500:])
+    world.publish(key, found.body["content"])
+    assert world.state(key)["state"] == "current"
+
+
 def _all_cases(*cases) -> None:
     """Run every ``(label, call)`` and report all failures together."""
     failures = []
@@ -917,7 +1132,9 @@ def test_withdrawn():
                      for case in (_orphan_row, _moved_rows, _unverified_copy,
                                   _refused_text, _stopped_capture,
                                   _stopped_refused, _stopped_restore,
-                                  _put_back, _retired_meanwhile)))
+                                  _put_back, _retired_meanwhile,
+                                  _older_version, _steps_name_the_namespace,
+                                  _wrong_names, _lost_text)))
     finally:
         world.close()
 

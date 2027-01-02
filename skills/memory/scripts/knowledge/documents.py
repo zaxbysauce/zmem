@@ -67,6 +67,7 @@ __all__ = [
     "IntegrityError",
     "KBClient",
     "MarkdownStore",
+    "OversizedError",
     "TargetError",
     "TransportError",
     "canonical_content",
@@ -77,7 +78,7 @@ __all__ = [
     "parse_segmented_digest",
     "prepare_document",
     "segment_digest",
-    "text_digest",
+    "text_digests",
     "validate_logical_key",
     "version_locator",
 ]
@@ -127,6 +128,10 @@ class MissingVersionError(TargetError):
     unreadable)."""
 
 
+class OversizedError(TargetError):
+    """The file is above the size limit, so it was not read."""
+
+
 class ConflictError(TargetError):
     """The immutable version exists with DIFFERENT content.  The companion
     never overwrites: the caller must choose a new logical key or version."""
@@ -152,13 +157,18 @@ def _canonical_form(text: str) -> bytes:
     return (text.rstrip("\n") + "\n").encode("utf-8")
 
 
-def text_digest(content: bytes) -> str | None:
-    """The digest these file bytes would get if their text were captured (an
-    editor may change line ends or the last newline), or None if not UTF-8."""
+def text_digests(content: bytes) -> frozenset[str]:
+    """The digests these file bytes could get if their text were captured.
+
+    An editor may change line ends or the last newline, or add or remove a
+    byte order mark.  A capture keeps a mark that it is given, so the text
+    counts with and without it.  Empty when the bytes are not UTF-8."""
     try:
-        return content_digest(_canonical_form(content.decode("utf-8")))
+        text = content.decode("utf-8-sig")
     except UnicodeDecodeError:
-        return None
+        return frozenset()
+    return frozenset(content_digest(_canonical_form(mark + text))
+                     for mark in ("", "\ufeff"))
 
 
 def canonical_content(text: str) -> bytes:
@@ -434,7 +444,7 @@ def _read_bounded(path: Path, max_bytes: int, what: str) -> bytes:
                 break
             data += chunk
         if len(data) > max_bytes:
-            raise TargetError(
+            raise OversizedError(
                 "%s exceeds the %d byte limit" % (what, max_bytes))
         return data
     finally:
@@ -612,7 +622,10 @@ class MarkdownStore:
     def _read_verified(self, final: Path, digest: str) -> bytes | None:
         if _is_reparse_point(final) or not final.is_file():
             return None
-        data = _read_bounded(final, MAX_CONTENT_BYTES, "note file")
+        try:
+            data = _read_bounded(final, MAX_CONTENT_BYTES, "note file")
+        except OversizedError:
+            return None  # no published version is that large
         return data if content_digest(data) == digest else None
 
     def read(self, locator: str) -> bytes:
