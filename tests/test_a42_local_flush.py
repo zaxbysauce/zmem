@@ -884,6 +884,40 @@ class DependsOnOptionTest(RemoteHubBase):
         self.assertEqual(got, want)
         self.assertEqual(self._pending_ids(), [])
 
+    def test_a_child_ends_when_its_parent_went_to_a_hub(self):
+        """Item 88: the local store does not know the parent."""
+        parent = self._add("a42 parent amber")
+        self._flush()
+        self._add("a42 child cobalt", parent)
+        self.assertEqual(self._flush_cli().returncode, 0)
+        self.assertEqual(self._statuses(), [
+            ("committed", None), ("blocked", "dependency_not_committed")])
+        self.assertEqual(self._flush()[0], [])
+
+    def test_an_older_local_answer_does_not_end_a_child(self):
+        """Item 88, for ``ops-flush --local``: another flush commits the parent
+        while this one waits for apply-ops."""
+        from storelib import cli as cli_mod
+        parent = self._add("a42 parent amber")
+        child = self._add("a42 child cobalt", parent)
+        last = self._add("a42 last walnut", child)
+
+        def older_answer(*_args, **_kwargs):
+            self.opqueue.mark_receipts(
+                "local", [{"op_id": parent, "status": "committed"}], self.env)
+            return subprocess.CompletedProcess([], 0, json.dumps({"receipts": [
+                {"op_id": parent, "status": "rejected",
+                 "error": "vector_preparation_retry"},
+                *({"op_id": op_id, "status": "blocked",
+                   "error": "dependency_not_committed"}
+                  for op_id in (child, last))]}), "")
+
+        with (redirect_stdout(io.StringIO()),
+              mock.patch.object(subprocess, "run", older_answer)):
+            self.assertEqual(
+                cli_mod._cmd_ops_flush(None, mock.Mock(local=True)), 0)
+        self.assertEqual(self._pending_ids(), [child, last])
+
     def test_a_dependency_that_is_no_id_is_refused(self):
         for value in ("", "  "):
             r = self._cli("supersede", {"id_or_dep": "x", "reason": "old"}, value)

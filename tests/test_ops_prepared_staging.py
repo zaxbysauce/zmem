@@ -463,7 +463,7 @@ class QueueAgainstTheEngineTests(_PreparedOpsCase):
             "namespace": "project:ops-staged", "content": content},
             depends_on=depends_on)["op_id"]
 
-    def _flush(self, after_answer=lambda: None, requests=99):
+    def _flush(self, after_answer=lambda: None, requests=99, principal=""):
         """Flush to the engine, which stops to answer after some requests."""
         test, sent = self, []
 
@@ -472,7 +472,10 @@ class QueueAgainstTheEngineTests(_PreparedOpsCase):
                 if len(sent) == requests:
                     return {"ok": False, "reason": "hub-unreachable"}
                 sent.append([op["op_id"] for op in batch])
-                answer = {"ok": True, "receipts": test.apply(batch)}
+                answer = {"ok": True, "receipts": test.ops.apply_ops(
+                    test.conn, batch, principal=principal,
+                    principal_lookup=lambda _name: test.principal,
+                    default_principal=test.principal)["receipts"]}
                 after_answer()
                 return answer
 
@@ -565,19 +568,40 @@ class QueueAgainstTheEngineTests(_PreparedOpsCase):
         ).fetchone()[:], (3, 3))
         self.assertEqual(self._flush(), ([], None))
 
-    def test_a_blocked_child_stays_for_a_delivered_parent_only(self):
-        """Item 88: the other flush can also get ``duplicate``."""
-        for status, kept in (("committed", True), ("duplicate", True),
-                             ("rejected", False)):
-            parent = self._queue(f"Parent note, {status}.")
-            child = self._queue(f"Child note, {status}.", parent)
+    def test_which_delivered_parent_keeps_a_blocked_child(self):
+        """Item 88: one that was pending when the flush read the queue. The
+        other flush can also get ``duplicate``."""
+        for status, was_pending, kept in (
+                ("committed", True, True), ("duplicate", True, True),
+                ("rejected", True, False),
+                ("committed", False, False), ("duplicate", False, False)):
+            case = f"{status} {was_pending}"
+            parent = self._queue(f"Parent note, {case}.")
+            child = self._queue(f"Child note, {case}.", parent)
             opqueue.mark_receipts("local", [{"op_id": parent, "status": status}])
             opqueue.mark_receipts("local", [{
                 "op_id": child, "status": "blocked",
-                "error": "dependency_not_committed"}])
+                "error": "dependency_not_committed"}],
+                pending_before={parent, child} if was_pending else {child})
             self.assertEqual(self._outcomes()[parent][0], status)
             self.assertEqual(self._outcomes()[child][0],
-                             "pending" if kept else "blocked", status)
+                             "pending" if kept else "blocked", case)
+
+    def test_a_parent_is_not_sent_again_as_another_principal(self):
+        """Item 88: the ledger of the second principal has no parent."""
+        parent = self._queue("Parent note about amber.")
+        self._flush(principal="p-a")
+        child = self._queue("Child note about cobalt.", parent)
+        last = self._queue("Last note about walnut.", child)
+        sent, result = self._flush(principal="p-b")
+        self.assertEqual((sent, result["ok"]), ([[child, last]], True))
+        blocked = ("blocked", "dependency_not_committed")
+        self.assertEqual(self._outcomes(), {
+            parent: ("committed", None), child: blocked, last: blocked})
+        self.assertEqual(self._flush(principal="p-b"), ([], None))
+        self.assertEqual(self._stored(), ["Parent note about amber."])
+        self.assertEqual([tuple(row) for row in self.conn.execute(
+            "SELECT op_id, principal FROM applied_ops")], [(parent, "p-a")])
 
     def test_two_flushes_of_the_same_rows_apply_them_once(self):
         """Item 88: the second flush runs before the first one marks its rows."""
@@ -603,6 +627,7 @@ class QueueAgainstTheEngineTests(_PreparedOpsCase):
 
         old = op("old", "An earlier note about granite.")
         self.assertEqual(self.apply([old])[0]["status"], "committed")
+        self.preparations.clear()
         got = self.apply([
             op("empty", "A note about amber.", depends_on=""),
             op("child", "A note about cobalt.", depends_on="empty"),
@@ -614,6 +639,10 @@ class QueueAgainstTheEngineTests(_PreparedOpsCase):
             ("rejected", "invalid_operation"),
             ("blocked", "dependency_not_committed"),
             ("duplicate", None), ("committed", None), ("committed", None)])
+        # No vector is prepared for the refused op.
+        self.assertEqual([text for text, _worker in self.preparations], [
+            "A note about cobalt.", "A note about velvet.",
+            "A note about walnut."])
         self.assertEqual(self._stored(), [
             "A note about velvet.", "A note about walnut.",
             "An earlier note about granite."])

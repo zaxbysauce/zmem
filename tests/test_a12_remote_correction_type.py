@@ -491,11 +491,36 @@ def test_credential_in_a_namespace_is_refused_and_not_written():
         assert _traces(client, TOKEN_BODY) == []
 
 
+# Above 4 MiB. Three bytes for each character, because masking takes longer for
+# more characters. It still fits in the queue file (10 MiB).
+LARGE = REMEMBER + (" " + "\u4e2d" * 20) * 69_000 + " end of the note"
+
+
+def test_a_large_correction_that_evicts_an_item_names_both():
+    """Issue #772 item 66: the local queue was full."""
+    client, _hub_dir = _case("too-large-full")
+    env = _client_env(client)
+    _run_hook(_local(env), PLAIN)
+    [path] = client.glob("queue/*.json")
+    [item] = json.loads(path.read_text(encoding="utf-8"))
+    path.write_text(json.dumps([
+        {**item, "id": f"old-{i}", "dedup_key": f"key-{i}", "type": "auto",
+         "explicit_correction": False,
+         "timestamp": f"2026-10-01T00:{i // 60:02}:{i % 60:02}Z"}
+        for i in range(100)]), encoding="utf-8")
+    output = _run_hook(env, LARGE)
+    assert "too large to send to the hub" in output, output[:400]
+    assert "kept in the local correction queue" in output, output[:400]
+    assert "evicted queue item old-0" in output, output[:400]
+    kept = json.loads(path.read_text(encoding="utf-8"))
+    assert len(kept) == 100, len(kept)
+    assert [i["id"] for i in kept[:-1]] == [f"old-{i}" for i in range(1, 100)]
+    assert kept[-1]["message"].endswith(" end of the note")
+
+
 def test_a_correction_that_is_too_large_is_not_lost_silently():
     """Issue #772 item 66: the hub would refuse it, so it is not queued."""
-    # Three bytes for each character, because masking takes longer for more
-    # characters. It still fits in the queue file (10 MiB).
-    large = REMEMBER + (" " + "\u4e2d" * 20) * 69_000 + " end of the note"
+    large = LARGE
     client, _hub_dir = _case("too-large")
     env = _client_env(client)
     # This hook keeps the text in the local queue, and says so.
