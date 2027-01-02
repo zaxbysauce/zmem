@@ -55,6 +55,10 @@ _LATE = "query_expansion.TIME_LIMIT_S = -1"
 FAKE_SECRET = "ghp_" + "A1b2C3d4" * 5
 _RERANK = ("cli._ce_cli_allowed = lambda **_: True; "
            "recall._cross_maybe_rerank = lambda _query, rows: rows[::-1]")
+# A reranker that puts the rows of the other tier first, or one that sorts by id.
+_GLOBAL_FIRST = _RERANK.replace(
+    "rows[::-1]", "sorted(rows, key=lambda row: row['namespace'] == 'project:expand')")
+_BY_ID = _RERANK.replace("rows[::-1]", "sorted(rows, key=lambda row: row['id'])")
 
 
 class Store:
@@ -146,6 +150,28 @@ def _ids(answer):
 
 def _expansion(answer):
     return answer["diagnostics"]["expansion"]
+
+
+def _bytes(answer):
+    """The size of a preview page on the wire, with its line end."""
+    return len(json.dumps(answer, ensure_ascii=False, separators=(",", ":")).encode()) + 1
+
+
+def _tokens(answer):
+    """What a page costs: its report, and the visible text of each row."""
+    texts = ["\n".join((row["content"], row["source_ref"], json.dumps(
+        {key: row[key] for key in ("support", "provenance")}))) for row in answer["results"]]
+    return (len(json.dumps(answer["diagnostics"])) + len("\n".join(texts))) // 4
+
+
+def _pages(store, query, *argv, **options):
+    """Every page of a preview. Each one holds a row, so paging ends."""
+    pages = [store.recall(query, *argv, **options)]
+    while pages[-1]["next_cursor"]:
+        pages.append(store.recall(query, *argv, "--cursor", pages[-1]["next_cursor"],
+                                  **options))
+        assert pages[-1]["results"] and len(pages) < 40, pages[-1]
+    return pages
 
 
 def test_literal():
@@ -668,6 +694,58 @@ def test_bridge_is_one_step():
         assert _ids(store.recall(*QUESTION)) == [seed, bridge]
 
 
+def _late_bridge(store):
+    """The linked row is also an ordinary row of the last preview page."""
+    seed = store.memory(1, "Deploy pipeline cluster")
+    late = store.memory(2, "Rollback notes of many other unrelated words here", confidence=0.6)
+    for number in range(20, 26):
+        store.memory(number, f"Deploy pipeline note {number}")
+    store.link(seed, late, 0.5)
+    return seed, late, ("deploy pipeline cluster rollback", "--limit", "2",
+                        "--max-response-bytes", "60000")
+
+
+def test_bridge_without_its_parent():
+    """A belief head can replace the parent. Then the ordinary row stays."""
+    with _store() as store:
+        seed, late, query = _late_bridge(store)
+        assert _ids(store.recall(*query))[:2] == [seed, late]
+        head = "f" * 64
+        store.sql(
+            "INSERT INTO belief_head(id,namespace,topic_identity,content,head_state,"
+            "head_source_id,support_count,refresh_watermark,generator_revision) "
+            "VALUES (?,?,?,?,'active',?,1,?,'r')", head, HERE, head, "Deploy head", seed, OLD)
+        store.sql("INSERT INTO belief_head_source VALUES (?,?,'support',?,'')", head, seed, OLD)
+        plain, opened = (_pages(store, *query, "--diagnostics", expand=expand)
+                         for expand in (False, True))
+        before = {row["id"]: row for page in plain for row in page["results"]}
+        order = [mid for page in plain for mid in _ids(page)]
+        assert late in order and seed not in order, order
+        assert [mid for page in opened for mid in _ids(page)] == order
+        for page in opened:
+            reached = order[:order.index(_ids(page)[-1]) + 1]
+            bridge = _expansion(page)["bridge"]
+            assert "id" not in bridge and "rollback" not in (
+                bridge.get("missing_terms", ()) if late in reached else ()), page
+            assert all(row == before[row["id"]] for row in page["results"]), page
+
+
+def test_bridge_with_a_changed_source():
+    """A bridge that is also an ordinary row keeps what recall found about it."""
+    with _store() as store:
+        _seed, late, query = _late_bridge(store)
+        source = store.folder / "notes.md"
+        source.write_text("new", encoding="utf-8")
+        store.sql("UPDATE memory SET source_ref=?, source_hash=? WHERE id=?",
+                  f"file:{source}", "0" * 16, late)
+        plain, opened = (
+            [(row["confidence"], row["provenance"]["source_integrity"])
+             for page in _pages(store, *query, "--diagnostics", expand=expand)
+             for row in page["results"] if row["id"] == late] for expand in (False, True))
+        assert opened == plain == [(0.3, "changed")], (plain, opened)
+        assert _expansion(store.recall(*query))["bridge"]["id"] == late
+
+
 def test_report_of_a_page():
     """A page speaks for its rows and for the rows of the earlier pages."""
     with _store() as store:
@@ -685,12 +763,6 @@ def test_report_of_a_page():
         rest = store.recall(*query, "60000", "--cursor", page["next_cursor"])
         assert _ids(rest) == [second]
         assert _expansion(rest)["bridge"] == {"status": "not_needed"}, rest
-        # The longer report counts toward the limit of the page.
-        size = len(store.run(
-            "recall", "--namespace", HERE, "--json", "--no-hybrid", "--no-mmr", "--no-bump",
-            "--expand", "--query", *query, "60000").stdout.encode("utf-8"))
-        refused = store.recall(*query, str(size - 1), code=2)
-        assert refused["code"] == "minimum_budget", refused
 
     with _store() as store:
         _busy_store(store)
@@ -700,6 +772,128 @@ def test_report_of_a_page():
         assert _expansion(page)["recovered"] == [{"id": target, "reviewed": "merge-queue"}]
         rest = _expansion(store.recall(*query, "--cursor", page["next_cursor"]))
         assert rest["recovered"] == [] and rest["not_shown"] == 0, rest
+
+
+def test_recovered_row_on_a_later_page():
+    """A page can show rows behind ``--limit``, and each one has its rank."""
+    preview = ("--include-global", "--max-response-bytes", "60000", "--limit")
+    with _store() as store:
+        _uploads, _far, target = _tier_store(store, SHARED)
+        options = {"patch": _GLOBAL_FIRST}
+        plain = [mid for page in _pages(store, ASK, *preview, "1", expand=False, **options)
+                 for mid in _ids(page)]
+        pages = _pages(store, ASK, *preview, "1", **options)
+        order = [mid for page in pages for mid in _ids(page)]
+        assert sorted(order) == sorted({*plain, target}) and order.index(target) > 1, order
+        for page in pages:
+            report = _expansion(page)
+            assert report["original_ranks"] == {
+                mid: plain.index(mid) + 1 if mid in plain else None for mid in _ids(page)}
+            assert [item["id"] for item in report["recovered"]] == [
+                mid for mid in _ids(page) if mid == target]
+
+    with _store() as store:
+        # The recovered row lies behind the page, and a link brings it there.
+        _busy_store(store)
+        note = store.memory(2, "Client timeout note", namespace=SHARED)
+        train = store.memory(3, "Landing train timeout for the client of today")
+        target = store.memory(70, "Merge queue timeout for each client in orbit")
+        store.link(train, target, 0.9)
+        page = store.recall(ASK + " orbit", *preview, "2", patch=_BY_ID)
+        report = _expansion(page)
+        assert _ids(page) == [note, train, target], page
+        assert report["bridge"]["id"] == target == report["recovered"][0]["id"], report
+        # It is one row, so its text counts once.
+        assert report["added_tokens"] == len(page["results"][2]["content"]) // 4, report
+
+
+def test_page_that_fits():
+    """A page is refused only if it is too large with its own report."""
+    with _store() as store:
+        store.memory(1, "Deploy pipeline of the cluster: the rollback owner is the captain")
+        # One row in all: the length of a cursor depends on the clock.
+        for argv, status in ((QUESTION, "not_needed"),
+                             (("deploy pipeline convoy", "--limit", "1"), "incomplete")):
+            page = store.recall(*argv, "--max-response-bytes", "60000")
+            size = _bytes(page)
+            assert _expansion(page)["bridge"]["status"] == status, page
+            assert store.recall(*argv, "--max-response-bytes", str(size)) == page
+            small = store.recall(*argv, "--max-response-bytes", str(size - 1), code=2)
+            assert small["minimum_required_bytes"] == size, small
+            tokens = _tokens(page)
+            assert store.recall(*argv, "--max-render-tokens", str(tokens)) == page
+            small = store.recall(*argv, "--max-render-tokens", str(tokens - 1), code=2)
+            assert small["minimum_required_tokens"] == tokens, small
+
+    with _store() as store:
+        # A long first row and a high --limit: the ranks are only those of the page.
+        store.reviewed("landing-train", "merge-queue")
+        store.memory(1, "The landing train timeout " + "was long " * 330)
+        for number in range(20, 80):
+            store.memory(number, f"Upload timeout for client number {number}")
+        store.memory(2, "Merge queue timeout for every client is long", confidence=0.3)
+        page = store.recall(ASK, "--limit", "60", "--max-response-bytes", "65536")
+        assert 1 < len(_ids(page)) < 60, page
+        assert set(_expansion(page)["original_ranks"]) == set(_ids(page))
+
+
+def test_longer_page_with_a_shorter_report():
+    """The second row holds the long words, so the report loses more than it costs."""
+    words = [f"{name}{'-measured' * 6}" for name in ("alpha", "bravo", "delta", "gamma")]
+    with _store() as store:
+        store.memory(1, "Deploy runs at night")
+        store.memory(2, " ".join(words) + " deploy")
+        for number in (3, 4):
+            store.memory(number, f"Deploy note {number}")
+        query = (" ".join(["deploy", *words]), "--ids-only", "--limit", "4")
+        one, two = (store.recall(*query, "--max-total-rows", count, patch=_BY_ID)
+                    for count in ("1", "2"))
+        assert len(_ids(one)) == 1 and len(_ids(two)) == 2
+        # Each page has a cursor, and its length depends a little on the clock.
+        size = _bytes(two) + 16
+        assert size < _bytes(one), (two, one)
+        page = store.recall(*query, "--max-total-rows", "3", "--max-response-bytes", str(size),
+                            patch=_BY_ID)
+        assert _ids(page) == _ids(two) and _expansion(page) == _expansion(two), page
+
+
+def test_pages_at_a_tight_limit():
+    """Each page obeys the limit and holds a row, and the pages lose nothing."""
+    with _store() as store:
+        seed, bridge = _bridge_store(store)
+        for number in range(20, 26):
+            store.memory(number, f"Deploy note {number}" + " tall" * number)
+        query = (QUESTION[0], "--limit", "3")
+        single = _pages(store, *query, "--max-total-rows", "1")
+        order = [mid for page in single for mid in _ids(page)]
+        assert {seed, bridge} < set(order) and len(order) == len(set(order)) == 10, order
+        # The length of a cursor depends a little on the clock.
+        for option, cost, spare in (("--max-response-bytes", _bytes, 16),
+                                    ("--max-render-tokens", _tokens, 0)):
+            tight = max(map(cost, single)) + spare
+            for limit in (tight, 2 * tight):  # room for one row, and for some
+                pages = _pages(store, *query, option, str(limit))
+                assert [mid for page in pages for mid in _ids(page)] == order
+                assert max(map(cost, pages)) <= limit, (option, limit)
+            assert len(pages) < len(single), option
+
+
+def test_word_forms():
+    """A word is in a row by the rule of ordinary recall: also as its beginning."""
+    with _store() as store:
+        row = store.memory(1, "Every deployment deletes the rollbackish branches of deploys")
+        for number in range(20, 30):  # so that no word of the query is common
+            store.memory(number, f"Paint number {number}", namespace=ELSEWHERE)
+        # Ordinary recall calls a match direct if all or two words are in the row.
+        for query, kind, missing in (
+                ("deploy rollback branch", "direct", None),
+                ("deployments rollback", "prior_only", ["deployments"]),
+                ("rollback deploy-2", "prior_only", ["deploy-2"])):
+            plain = store.recall(query, "--diagnostics", expand=False)["results"]
+            assert [(item["id"], item["support"]["kind"]) for item in plain] == [(row, kind)]
+            bridge = _expansion(store.recall(query))["bridge"]
+            assert bridge.get("missing_terms") == missing, bridge
+            assert (bridge["status"] == "not_needed") is (missing is None), bridge
 
 
 def test_bridge_with_a_foreign_edge():

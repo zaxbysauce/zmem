@@ -72,7 +72,9 @@ the entity and one holds that alias. It learns nothing from queries.
   must hold each of them. A reviewed name replaces an identifier only if it is
   another name of exactly that identifier (`parse_config`, now `load_config`).
   If the identifier is one word of a longer reviewed phrase (`RFC-418 landing
-  train`, now `merge queue`), the row must still hold it.
+  train`, now `merge queue`), the row must still hold it. Each word of three or
+  more characters with a digit counts as an identifier, so `landing train timeout
+  2026` recovers nothing if no such row holds `2026`.
 - With `--include-global` or without `--namespace`, these rows and the aliases
   come only from the project, and its row limit stays. Other namespaces keep
   their rows, so a `user:global` memory is not found by a reviewed name.
@@ -82,6 +84,11 @@ the entity and one holds that alias. It learns nothing from queries.
   `--link-budget` rows. Its link can have any relation except `contradicts`, so
   also `updates`, `extends` and `derives`. The memory must be live, valid, in
   the namespace of its parent, above the confidence floor, and not contradicted.
+- A row holds a word by the rule of ordinary recall: a word of three or more
+  letters also matches a longer word that starts with it (`deploy` matches
+  `deployment`, not the reverse). An identifier must be there literally.
+- If a belief head replaces the parent of the bridge, a bridge that is also an
+  ordinary row of the answer keeps its ordinary place.
 
 These checks are only for the rows that the option adds. Ordinary linked rows do
 not pass them, so a memory that the bridge refuses can still be in the answer, as
@@ -90,8 +97,9 @@ it is without `--expand`.
 `diagnostics.expansion` reports `terms`, `recovered`, `not_shown`,
 `added_tokens` and `bridge`. If a row was recovered, `original_ranks` gives the
 rank of each row without `--expand`, or null. A preview page also has
-`page_rows`, its `--limit`. The report of a page lists the recovered rows of that
-page. For `not_shown` and `bridge`, the rows of the earlier pages count as shown.
+`page_rows`, its `--limit`. The report of a page lists the recovered rows and the
+ranks of that page. For `not_shown` and `bridge`, the rows of the earlier pages
+count as shown.
 
 Bridge `status` is `not_needed`, `added` with the stored `edge`, or `incomplete`
 with a `reason`: `row_budget`, `deadline`, `no_eligible_bridge`,
@@ -103,9 +111,10 @@ another row without the checks of a bridge, holds.
 
 `terms_cut` says that the searched memories hold more aliases than recall used
 (8). `error` says that the extra search stopped (`deadline` or `search_failed`).
-The report counts toward the response budget. The extra work has a limit of 0.5
-seconds. Recall checks it before the search for reviewed terms and before the
-search for a bridge. It does not stop a search that runs.
+The report counts toward the response budget: each page is measured with its own
+report. The extra work has a limit of 0.5 seconds. Recall checks it before the
+search for reviewed terms and before the search for a bridge. It does not stop a
+search that runs.
 
 ## Automatic capture backlog
 
