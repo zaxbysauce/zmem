@@ -4695,6 +4695,28 @@ def _check_hermes_plugin(repo_root: Path) -> dict:
     )
 
 
+def _opencode_runtime(package_json: Path) -> dict:
+    """Adapter version on disk, and the transport this environment selects.
+
+    A running OpenCode can hold an older copy or another environment: the
+    plugin writes its own values to the OpenCode log when it loads."""
+    version = transport = "unknown"
+    try:
+        value = json.loads(package_json.read_text(encoding="utf-8")).get("version")
+        if isinstance(value, str) and value:
+            version = value
+    except (OSError, ValueError, AttributeError):
+        pass
+    try:
+        from fleet.transport import resolve_transport_mode  # noqa: PLC0415
+
+        mode, _reason = resolve_transport_mode(os.environ)
+        transport = mode.value if mode is not None else "unavailable"
+    except Exception:  # noqa: BLE001 - a diagnostic must not fail the report
+        pass
+    return {"version": version, "transport": transport}
+
+
 def _check_opencode_adapter(repo_root: Path,
                             host_binary: str | None = None) -> dict:
     """Issue #66 (design step 6): the OpenCode host-adapter surface check.
@@ -4702,7 +4724,8 @@ def _check_opencode_adapter(repo_root: Path,
     Three states, no fixture or store writes (read-only file presence +
     shutil.which only):
     - ``fail`` — any of opencode-plugin/package.json, opencode-plugin/
-      index.mjs, or skills/memory/scripts/opencode_bridge.py is missing from
+      server.mjs (the entry that OpenCode loads), opencode-plugin/index.mjs,
+      or skills/memory/scripts/opencode_bridge.py is missing from
       the repo checkout (a tree predating #66 reports this by design);
     - ``not_applicable`` — the package is complete but no executable is
       resolved by ``shutil.which(host_binary or "opencode")`` (opencode is
@@ -4718,6 +4741,8 @@ def _check_opencode_adapter(repo_root: Path,
     required = {
         "opencode-plugin/package.json":
             repo_root / "opencode-plugin" / "package.json",
+        "opencode-plugin/server.mjs":
+            repo_root / "opencode-plugin" / "server.mjs",
         "opencode-plugin/index.mjs":
             repo_root / "opencode-plugin" / "index.mjs",
         "opencode-plugin/diagnostics.mjs":
@@ -4741,12 +4766,16 @@ def _check_opencode_adapter(repo_root: Path,
               " the tree to the current release.",
             opencode=details,
         )
+    runtime = _opencode_runtime(required["opencode-plugin/package.json"])
+    details.update(runtime)
+    package = ("OpenCode adapter package %(version)s (transport in this "
+               "environment: %(transport)s) is complete" % runtime)
     executable = shutil.which(host_binary or "opencode")
     if not executable:
         return _check(
             "opencode-adapter",
             "not_applicable",
-            "OpenCode adapter package is complete, but the opencode "
+            package + ", but the opencode "
             "executable is not on PATH — opencode is not installed on this "
             "machine, so there is nothing to integrate yet.",
             opencode=details,
@@ -4755,7 +4784,7 @@ def _check_opencode_adapter(repo_root: Path,
     return _check(
         "opencode-adapter",
         "pass",
-        "OpenCode adapter package is complete and the opencode executable "
+        package + " and the opencode executable "
         "is on PATH.",
         opencode=details,
     )

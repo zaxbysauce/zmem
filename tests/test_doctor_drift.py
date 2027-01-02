@@ -178,6 +178,7 @@ class DoctorServedDriftCliTest(unittest.TestCase):
         # and the exit-code contract of THIS suite (warn/skip never flip ok)
         # keeps testing served-drift alone.
         _write_text(self.repo / "opencode-plugin" / "package.json", "{}\n")
+        _write_text(self.repo / "opencode-plugin" / "server.mjs", "\n")
         _write_text(self.repo / "opencode-plugin" / "index.mjs", "\n")
         _write_text(self.repo / "opencode-plugin" / "diagnostics.mjs", "\n")
         _write_text(

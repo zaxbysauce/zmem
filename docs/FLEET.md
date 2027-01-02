@@ -217,10 +217,53 @@ it, so a matrix-only edit fails CI), never a silent edit.
 |---|---|---|
 | Claude Code | 2.1.283 | Fleet-hub install fact at issue #280 filing (2026-10-05); no in-repo numeric pin exists. |
 | Codex CLI | 0.160.0 | Fleet-hub install fact at issue #280 filing (2026-10-05); no in-repo numeric pin exists. |
-| OpenCode | 1.18.30 | Fleet-hub install fact at issue #280 filing (2026-10-05); the native OpenCode plugin registers a split surface — passive recall via `experimental.chat.system.transform`, precompact via `experimental.session.compacting`, explicit recall via `zmem_recall`/`zmem_session_start`, and explicit fleet capture via `zmem_add`. The capture tool derives `session:<OpenCode session>` provenance itself, routes remote writes to the authenticated hub (including its namespace guard and attribution), and has no local fallback; session-start and automatic capture/retention moments remain `capability_gap`. In fleet mode `zmem_recall` calls the hub `recall` tool and names the cause when no search ran. A PostgreSQL hub gives OpenCode no memory: the adapter cannot acknowledge a reservation and the hub has no `recall` tool, so the plugin shows one toast per top-level session and adds a system line, repeated on every step until the final answer of a user turn that carried it completes without error (at most 10 user turns per session, or about 3 turns when the host reports no reply). The archive keeps the first and last 2,000 characters of each tool output. The OpenCode transcript archive masks secret shapes, so it can lose text that only looks like one (for example `PASS: tests/foo.sh` at the start of a line). On Linux and macOS the default archive (`<ZMEM_DATA>/transcripts/opencode`) is private to the user: before each write the adapter sets the folder to 0700 and the session file to 0600, also when an earlier version made them, so other accounts (for example a backup or service user) lose access to that folder. Files of an earlier version stay as they were until the first write after the upgrade. A program that had such a file open before keeps its read access, also to later text, until it closes the file. The adapter writes no turn and prints one line on stderr for each turn when a mount ignores the mode change, or when the folder or the file is a symlink or has another owner; symlinks higher in the path are followed. The remedy is to set `ZMEM_OPENCODE_TRANSCRIPTS` to another folder: the adapter does not change modes there, so choose a private folder: files there follow your umask, and they now hold assistant text and tool output. A `~` at the start of that variable now means the home folder, as in `mine-history`; files that an earlier version wrote to a folder named `~` are not moved. A nested host that inherits `ZMEM_OPENCODE_TRANSCRIPTS` while its `ZMEM_DATA` differs does not harden the folder; the outer host normally has already made it private. A symlink to the default folder, or another letter case on macOS, counts as another folder. Windows has no such mode bits: there the ACL of the data folder applies, and the adapter does not check it. An explicit `zmem_recall` takes a `global_limit`; see [OpenCode fleet recall bound](#opencode-fleet-recall-bound). With `limit` 0 a hub is not searched: the answer is empty, with the reason `zero-limit`. With a local store, `limit` 0 stops only the project rows. |
+| OpenCode | 1.18.30 | Fleet-hub install fact at issue #280 filing (2026-10-05); the native OpenCode plugin registers a split surface — passive recall via `experimental.chat.system.transform`, precompact via `experimental.session.compacting`, explicit recall via `zmem_recall`/`zmem_session_start`, and explicit fleet capture via `zmem_add`. The capture tool derives `session:<OpenCode session>` provenance itself, routes remote writes to the authenticated hub (including its namespace guard and attribution), and has no local fallback; session-start and automatic capture/retention moments remain `capability_gap`. In fleet mode `zmem_recall` calls the hub `recall` tool and names the cause when no search ran. One user turn has one memory text; see [OpenCode memory in a user turn](#opencode-memory-in-a-user-turn). A PostgreSQL hub gives memory to an OpenCode compaction, through a reservation, and none to a conversation: the adapter cannot acknowledge a reservation and the hub has no `recall` tool, so the plugin shows one toast per top-level session and adds a system line, repeated on every step until the final answer of a user turn that carried it completes without error (at most 10 user turns per session, or about 3 turns when the host reports no reply). The archive keeps the first and last 2,000 characters of each tool output. The OpenCode transcript archive masks secret shapes, so it can lose text that only looks like one (for example `PASS: tests/foo.sh` at the start of a line). On Linux and macOS the default archive (`<ZMEM_DATA>/transcripts/opencode`) is private to the user: before each write the adapter sets the folder to 0700 and the session file to 0600, also when an earlier version made them, so other accounts (for example a backup or service user) lose access to that folder. Files of an earlier version stay as they were until the first write after the upgrade. A program that had such a file open before keeps its read access, also to later text, until it closes the file. The adapter writes no turn and prints one line on stderr for each turn when a mount ignores the mode change, or when the folder or the file is a symlink or has another owner; symlinks higher in the path are followed. The remedy is to set `ZMEM_OPENCODE_TRANSCRIPTS` to another folder: the adapter does not change modes there, so choose a private folder: files there follow your umask, and they now hold assistant text and tool output. A `~` at the start of that variable now means the home folder, as in `mine-history`; files that an earlier version wrote to a folder named `~` are not moved. A nested host that inherits `ZMEM_OPENCODE_TRANSCRIPTS` while its `ZMEM_DATA` differs does not harden the folder; the outer host normally has already made it private. A symlink to the default folder, or another letter case on macOS, counts as another folder. Windows has no such mode bits: there the ACL of the data folder applies, and the adapter does not check it. An explicit `zmem_recall` takes a `global_limit`; see [OpenCode fleet recall bound](#opencode-fleet-recall-bound). With `limit` 0 a hub is not searched: the answer is empty, with the reason `zero-limit`. With a local store, `limit` 0 stops only the project rows. |
 | Hermes | 0.21.1 | In-repo source pin `cdf4c76` (`scripts/host_canary.py` default; `tests/fixtures/canary/hermes/cdf4c76.json`; asserted by `tests/test_host_canary.py`). Present at the issue's pinned base 80b39602 and unchanged at d116a67. |
 | ZCode | 3.15.3 | **Disclosed deviation:** AC4 asks for "the versions their adapters in this repo target", but the repo contains no numeric ZCode host pin anywhere (checked the plugin manifests, the canary, README, and docs/CLAIMS-AUDIT at both 80b39602 and d116a67). The floor recorded here is `ZCode.exe` ProductVersion 3.15.3.8237, probed on the dev box on 2026-10-15 — the host generation the `hooks.zcode.json` process-hook adapter actually runs on — and is a probe, not an adapter-targeted pin. |
 | DeepSeek (dsh) | 0.2.1-rc.2 | Native Cordis adapter (`deepseek-plugin/`, issues #374/#375). The peerDependencies in `deepseek-plugin/package.json` pin the exact published `@deepseek-ai/*` set the adapter was probed against; **preview-scoped** — first-class support claims require the passing native canary at `docs/host-gate-evidence/deepseek/` (currently `win32`/`headless` only). |
+
+### OpenCode memory in a user turn
+
+To install the adapter, add the folder `opencode-plugin` of a ZMem checkout to
+`plugin` in the OpenCode configuration. First run `npm ci` in that folder to
+install its dependencies.
+OpenCode reads the entry from `package.json` (`server.mjs`) and refuses
+`index.mjs` as an entry, because that module also exports values that are not
+plugins. At load the plugin writes its version and the configured transport to
+the OpenCode log, without a check that the store or the hub is there.
+`store.py doctor` shows the version on disk and the transport that its own
+environment gives, or `unavailable`. To remove the adapter, remove the folder from `plugin` and restart
+OpenCode: the held text is only in the memory of that process.
+
+OpenCode builds the system prompt again for every model call, but a hub gives a
+row to a session once. The plugin therefore asks for memory at the first
+conversation step of a user prompt, and every later step and provider retry of
+that turn gets the same text. A new prompt asks again, also a prompt that waits
+while OpenCode works: it starts a new turn in the same run. With a hub, the
+memory of the earlier prompt is then gone for the rest of that run.
+
+- A title request before that step gets no memory and uses no rows. OpenCode
+  does not tell this hook which requests are titles, so a title request during
+  the turn gets the held text, without another call to the hub.
+- A compaction gets its rows through a reservation that is never acknowledged,
+  so they stay available to the conversation. A hub before 0.109.0 cannot
+  reserve: there, a compaction gets no memory. A PostgreSQL hub gives a
+  compaction memory in this way, but a conversation none.
+- An empty answer is asked for once more in the same turn, because a failed call
+  can look empty. After two empty answers the turn has no memory.
+- The text is released when the session becomes idle or is deleted, at the next
+  prompt, and when the plugin is disposed. The plugin holds at most 256 sessions
+  and 4 MiB. A memory that is purged, superseded or expired during a turn, or
+  whose access is revoked, stays in the prompt until that turn ends.
+- The hub counts rows as delivered when it selects them. A turn that is
+  cancelled after that, or an answer that is lost, uses up its rows for the
+  session (6 hours). A new prompt that arrives while the hub still answers the
+  earlier one can therefore get no memory. Local mode keeps no such record and repeats rows in the
+  next turn.
+- On a host that does not run `experimental.chat.messages.transform`, the first
+  conversation request after the start gets no memory, and a title before it
+  gets none either. Later the first request of a turn asks for memory, also when
+  that is a title.
 
 ### OpenCode fleet prefetch bounds
 

@@ -99,9 +99,15 @@ await check("AC1: compaction does not count as delivery", async () => {
   const context = [];
   await plugin["experimental.session.compacting"](
     { sessionID: "s" }, { context });
-  assert.deepEqual(context, []);
-  await request(plugin, "s", "compaction");
-  assert.equal((await request(plugin, "s", "build")).length, 1);
+  assert.deepEqual(context, ["<<<FAKE passive memory>>>"],
+    "a reservation gives the compaction its memory");
+  assert.deepEqual(await request(plugin, "s", "compaction"), []);
+  const main = await request(plugin, "s", "build");
+  assert.equal(main.length, 1);
+  assert.match(main[0], /no memory to conversation requests/);
+  assert.doesNotMatch(main[0], /FAKE passive memory/);
+  assert.deepEqual(hubCalls().map((c) => [c.tool, c.arguments.reserve]),
+    [["prefetch", true], ["prefetch", false]], "nothing is acknowledged");
 });
 
 await check("AC1: without chat.params the line repeats three times only",

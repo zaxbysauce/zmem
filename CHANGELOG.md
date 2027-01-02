@@ -9,6 +9,14 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Features
 
+- **`recall --json --expand` finds a memory that uses another reviewed name**
+  (issue #635). It is off by default, and automatic injection does not use it.
+  - It also searches the other names of an entity. Two names belong together
+    only after `entity-merge --confirm` or `reconcile-entity-aliases --apply`.
+    Recall learns no names from queries. At most two rows are added or move up.
+  - If no row holds some word of the question, it can add one linked memory and
+    shows the link that it used. If none fits, the report says `incomplete`.
+
 - `knowledge capture` and `knowledge retry` report a conflict when a local
   Markdown note was edited outside zmem. They keep the edited file and do not
   move the pointer. A repeat without a change writes nothing. The new command
@@ -74,6 +82,26 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   contract, and WAL refusal.
 
 ### Fixed
+
+- **`purge` and read-only commands handle three rare cases**
+  ([#772](https://github.com/zaxbysauce/zmem/issues/772)):
+  - `purge --scrub-backups` prints a WARNING when the only proof that a backup is
+    clean can be a copy of the record of the store.
+  - If `purge` cannot withdraw an old "clean" record, it leaves the backups as
+    they are, so the next run can still search for the text.
+  - When `purge` finds leftover text of one ID, another ID that was not searched
+    keeps its `partial` mark.
+  - On Windows, a command no longer fails at once when another command is just
+    removing the `-wal` file of the store. It tries again for a moment.
+
+- **OpenCode loads the ZMem plugin, and memory stays for a whole user turn**
+  ([#618](https://github.com/zaxbysauce/zmem/issues/618)). Run `npm ci` in the
+  folder `opencode-plugin`, and add that folder to `plugin` in the OpenCode
+  configuration. Before, OpenCode refused the module. With a hub, the first
+  conversation step of a turn selects memory, and the later steps get the same
+  text. Title and compaction requests no longer use it up. `store.py doctor`
+  and the OpenCode log show the plugin version and the transport. The limits are
+  in `docs/FLEET.md`, "OpenCode memory in a user turn".
 
 - Queued and local writes get stuck less often
   ([#768](https://github.com/zaxbysauce/zmem/issues/768)):
