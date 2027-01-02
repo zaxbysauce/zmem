@@ -4412,6 +4412,7 @@ def _recall_memory_impl(
     _ranking_now_epoch: float | None = None,
     diagnostics: bool = False,
     unscoped_global_limit: int | None = None,
+    expand_rows: int | None = None,
 ) -> list[dict]:
     """FTS5 keyword recall with composite ranking + optional hybrid RRF fusion.
 
@@ -4890,6 +4891,47 @@ def _recall_memory_impl(
     # below (#114: popularity rewards query-MATCHED rows only).
     bump_ids = [r["id"] for r in results
                 if not r.get("_graph_arrival_only")]
+    # Issue #635 (opt-in): a recovered row, a bridge and a row that lost its
+    # place earn no use count. A bridge takes one of the linked rows.
+    bridge = None
+    if expand_rows is not None and diagnostic_run is not None:
+        from storelib.query_expansion import expand_results
+        plain_ids = {row["id"] for row in results}
+        # Only the project tier recovers rows, inside its own row limit.
+        own, slots = ns_list, limit
+        if scopes is not None:
+            own = _scoped_namespaces(conn, scopes, include_global=False)[0]["project"]
+            slots = (scoped_slots or _DEFAULT_TIER_SLOTS)["project"]
+        results, bridge, diagnostic_run.expansion = expand_results(
+            conn, query, results, namespaces=own if slots > 0 else [], slots=slots,
+            page=expand_rows or None, link_slots=link_budget if link_hops >= 1 else 0,
+            min_confidence=min_confidence, now_iso=_epoch_to_inject_iso(now_epoch),
+            refuse={*(exclude_ids or ()), *card_suppressed},
+        )
+        for row in [*results, *([bridge] if bridge else [])]:
+            if row["id"] in plain_ids:
+                continue
+            if scopes is not None and row is not bridge:
+                row["tier"] = "project"
+            # No tier search has checked the source file of a new row.
+            row.update(stale=False, _stale_note="")
+            if row["source_hash"] and row["source_ref"].startswith("file:"):
+                current = _source_hash(row["source_ref"])
+                check = ("unavailable" if not current else
+                         "matched" if current == row["source_hash"] else "changed")
+                if diagnostic_run.disclose_source_status:
+                    diagnostic_run.source_checks[row["id"]] = check
+                if check == "changed":
+                    row.update(
+                        confidence=round(row["confidence"] * 0.5, 3), stale=True,
+                        _stale_note=" [STALE SOURCE — source file changed since extraction]")
+        recovered = {item["id"] for item in diagnostic_run.expansion["recovered"]}
+        matched = {row["id"] for row in results} - recovered
+        bump_ids = [mid for mid in bump_ids if mid in matched]
+        if bridge is not None:
+            link_budget -= 1
+            card_suppressed = {*card_suppressed, bridge["id"]}
+            results = results + [bridge]
     if link_hops >= 1 and link_budget >= 1 and results:
         # Issue #250: an already-excluded seed contributes no neighbours. On
         # the passive lane those exclusions are the session's delivered ids,
@@ -5159,6 +5201,9 @@ def _recall_memory_impl(
         # so a head that never reached the fence suppresses zero rows.
         # Contested heads are delivered but never trusted for suppression.
         results = _suppress_represented_by_head_ns(results, fence_id)
+        if bridge is not None:
+            from storelib.query_expansion import keep_ordinary_bridge
+            results = keep_ordinary_bridge(diagnostic_run.expansion, results)
         # v11 (issue #61, 6.3): bump ONLY the query-matched rows — expansion
         # neighbors joined via `bump_ids` capture above, before expansion.
         # Issue #769: and only those that the caller gets, so not a row that
@@ -7032,6 +7077,7 @@ def recall_memory(
     _ranking_now_epoch: float | None = None,
     diagnostics: bool = False,
     unscoped_global_limit: int | None = None,
+    expand_rows: int | None = None,
 ) -> list[dict]:
     """Public recall seam with the correctness-preserving reuse layer
     (issue #474). Signature and behavior are IDENTICAL to the uncached path
@@ -7049,7 +7095,15 @@ def recall_memory(
 
     ``unscoped_global_limit`` (issue #769) bounds the ``user:global`` rows of
     a search of all namespaces, inside ``limit``. None sets no such bound.
+
+    ``expand_rows`` (issue #635) opts in to reviewed terms and one cited bridge
+    for a caller that shows pages of this many rows, or all rows if it is 0.
+    The caller of a page also settles ``diagnostics.expansion`` for it. None,
+    the default, adds nothing.
     """
+    if expand_rows is not None and (
+            not diagnostics or as_of or unscoped_global_limit is not None):
+        raise ValueError("expand_rows requires present-time recall with diagnostics")
     if unscoped_global_limit is not None and (
             namespace or scopes is not None or exact or for_injection):
         raise ValueError(
@@ -7107,7 +7161,7 @@ def recall_memory(
     if diagnostics:
         if not as_json or exact or for_injection:
             raise ValueError("recall diagnostics require ranked, non-injection JSON recall")
-        call_kwargs["diagnostics"] = True
+        call_kwargs.update(diagnostics=True, expand_rows=expand_rows)
         return _impl()
     return _reuse_mod.recall_with_reuse(
         conn, call_kwargs, _impl, _capture)
@@ -7154,6 +7208,7 @@ def _recall_memory_uncached(
     _ranking_now_epoch: float | None = None,
     diagnostics: bool = False,
     unscoped_global_limit: int | None = None,
+    expand_rows: int | None = None,
 ) -> list[dict]:
     """Explicit recall entry point (UserPromptSubmit, SubagentStart,
     and SessionStart hook surfaces share this path).
@@ -7219,6 +7274,7 @@ def _recall_memory_uncached(
             _ranking_now_epoch=_ranking_now_epoch,
             diagnostics=diagnostics,
             unscoped_global_limit=unscoped_global_limit,
+            expand_rows=expand_rows,
         )
 
     if scopes is not None:

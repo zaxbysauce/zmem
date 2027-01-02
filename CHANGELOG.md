@@ -9,6 +9,15 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Features
 
+- **`recall --json --expand` finds a memory that uses another reviewed name**
+  (issue #635). It is off by default, and automatic injection does not use it.
+  - It also searches the other names of an entity. Two names belong together
+    only after `entity-merge --confirm` or `reconcile-entity-aliases --apply`.
+    Recall learns no names from queries. At most two rows are added or move up
+    this way, and only from the project.
+  - If no row holds some word of the question, it can also add one linked memory
+    and shows the link that it used. If none fits, the report says `incomplete`.
+
 - **A memory can belong to files**
   ([#738](https://github.com/zaxbysauce/zmem/issues/738)). Give `add` or `update` the option
   `--path-pattern`, for example `src/**/*.tsx`. Before an agent edits a file that
