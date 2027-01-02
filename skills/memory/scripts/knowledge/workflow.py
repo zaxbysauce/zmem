@@ -737,6 +737,26 @@ def capture(*, target_id: str, logical_key: str, text: str,
         return (newest.state if newest is not None
                 and newest.digest == document.digest else None)
 
+    def _advance_entry(state: str, *, landed: bool = False) -> None:
+        """Mark the journal entry of this text.  When this text was published
+        before, its entry has ended, and a capture of other text can record a
+        newer one at any time.  That entry is not changed, and this capture
+        goes on.  ``landed``: the pointer is live, so its state is reported
+        whatever became of the older entry."""
+        try:
+            _journal_mark(tracked_journal, target_id=target_id,
+                          logical_key=logical_key, state=state,
+                          namespace=namespace, digest=document.digest)
+        except WorkflowError:
+            history = [
+                e for e in journal.entries()
+                if (e.target_id, e.logical_key, e.namespace)
+                == (target_id, logical_key, namespace)]
+            own = [e.state for e in history if e.digest == document.digest]
+            if (not history or history[-1].digest == document.digest
+                    or not (landed or own[-1:] == ["applied"])):
+                raise
+
     def _retired_reply(envelope: dict[str, Any],
                        row_id: str) -> dict[str, Any]:
         """Only the owner reverses a retirement (knowledge reconcile).  A
@@ -771,7 +791,7 @@ def capture(*, target_id: str, logical_key: str, text: str,
                 version=number, then=then,
                 blocked=(latest is not None
                          and latest.state not in TERMINAL_STATES)),
-            "journal_state": latest.state if latest is not None else None,
+            "journal_state": _own_state(),
         }
         if (latest is not None and latest.digest != document.digest
                 and latest.state not in TERMINAL_STATES):
@@ -1018,9 +1038,7 @@ def capture(*, target_id: str, logical_key: str, text: str,
         # transition) and a retry with the same screened content resumes
         # from here with a clean, content-free error.
         raise WorkflowError(str(exc)) from exc
-    _journal_mark(tracked_journal, target_id=target_id,
-                  logical_key=logical_key, state="doc_verified",
-                  namespace=namespace, digest=document.digest)
+    _advance_entry("doc_verified")
 
     envelope = _capture_envelope(
         version, existed=bool(create_result.existed_match), published=True)
@@ -1081,24 +1099,12 @@ def capture(*, target_id: str, logical_key: str, text: str,
                 digest=document.digest)
         return recorded
 
-    def _mark_landed() -> None:
-        """Record the live pointer.  When this text was published before, its
-        entry has ended, and a capture of other text may have recorded a
-        newer one meanwhile.  That entry is not changed."""
-        newest = journal.entry_for(target_id, logical_key, namespace)
-        if newest is None or newest.digest == document.digest:
-            _journal_mark(tracked_journal, target_id=target_id,
-                          logical_key=logical_key, state="applied",
-                          namespace=namespace, digest=document.digest)
-
     # 5. The pointer.
     if mode == "local":
         envelope["previous_note"] = previous_note
         if withdrawn is not None:
             return _retired_reply(envelope, withdrawn.row_id)
-        _journal_mark(tracked_journal, target_id=target_id,
-                      logical_key=logical_key, state="pointer_queued",
-                      namespace=namespace, digest=document.digest)
+        _advance_entry("pointer_queued")
         try:
             result = _link_checked(
                 conn,
@@ -1143,7 +1149,7 @@ def capture(*, target_id: str, logical_key: str, text: str,
             if _landed_match(landed, version=version,
                              digest=document.digest,
                              locator=document.locator):
-                _mark_landed()
+                _advance_entry("applied", landed=True)
                 _report_rival(envelope, _record_delivery(
                     "applied", version=landed.version, row_id=landed.row_id))
                 envelope.update({
@@ -1230,7 +1236,7 @@ def capture(*, target_id: str, logical_key: str, text: str,
             raise WorkflowError(
                 "knowledge capture refused after partial state: %s "
                 "(the attempt has been quarantined)" % str(exc)) from exc
-        _mark_landed()
+        _advance_entry("applied", landed=True)
         _report_rival(envelope, _record_delivery(
             result["status"], version=result["version"],
             row_id=result["row_id"], staked=False))

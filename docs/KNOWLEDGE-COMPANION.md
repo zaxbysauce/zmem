@@ -381,8 +381,8 @@ more, free the key with these steps. Name the namespace each time: without
 `reconcile` is not available: run `knowledge flush` first, and continue only
 when `status` in step 1 shows no queued entry for the key.
 
-1. Run one of these commands, and read the `locator` of the newest journal
-   entry. `status` lists the entries of all namespaces: take the one with your
+1. Run one of these commands, and read the `locator` and the `digest` of the
+   newest journal entry. `status` lists the entries of all namespaces: take the one with your
    `namespace` and the highest `seq`.
    - `knowledge reconcile --target <target> --key <key> --namespace <namespace> --json`
    - `knowledge status --target <target> --key <key> --namespace <namespace> --json`
@@ -410,15 +410,20 @@ journal = KnowledgeJournal(path)
 entry = journal.entry_for(**note)
 if entry is None:
     sys.exit(f"no journal entry for {note}: check the three names")
-journal.mark(**note, digest=entry.digest, state="quarantined")
+if entry.digest != "<digest>":
+    sys.exit("the newest entry is for another text: start again at step 1")
+journal.mark(**note, digest="<digest>", state="quarantined")
 ```
 
 5. Capture a new text under the key, in the same namespace.
 
+If the lost text turns up after step 4, its capture and `knowledge retry` are
+refused until another text is published under the key.
+
 The script changes one journal entry to `quarantined`. It stops with an error
-and changes nothing when a name or the folder is wrong, or when the newest
-entry of the key has already ended. It does not change the store or a note
-file. Do not edit `journal.json` by hand: the script takes the lock of the
+and changes nothing when a name or the folder is wrong, when the newest entry
+of the key is not the one from step 1, or when that entry has already ended.
+It does not change the store or a note file. Do not edit `journal.json` by hand: the script takes the lock of the
 journal and writes the file in one step.
 
 ## Notes that change outside zmem
@@ -437,7 +442,7 @@ the second comparison too.
 | Unchanged, same text, same pointer row and version as recorded | `noop` with `"unchanged": true`; nothing is written |
 | Unchanged, new text | The new version is published |
 | Edited, and the new text is the edited text | The new version is published |
-| Edited, only line ends changed or a byte order mark was added, new text | The new version is published |
+| Edited, only line ends changed or a byte order mark was added or removed, new text | The new version is published |
 | Edited in any other way | `pointer.status` is `conflict`, exit 1. The pointer does not move |
 | Edited, and larger than 4 MiB | The same conflict, with `actual_digest` null. The file must be shortened before its text can be captured |
 | Absent (deleted or renamed) | The publication continues; `previous_note` is `absent` |
@@ -447,6 +452,9 @@ A conflict reply has `conflict` (the locator, the expected and the actual
 digest, and the `pending` version) and `next_actions`. It has no note text.
 `doc_published` tells whether the pending file is already in the vault.
 
+The size limit is 4,194,304 bytes, and a byte order mark counts. So a note of
+exactly that size is larger than the limit when an editor adds a mark to it.
+
 An edit in the short time between the last comparison and the pointer commit
 stays in the file, but that capture does not report it. `knowledge check
 --locator` and the file itself still show it.
@@ -454,12 +462,12 @@ stays in the file, but that capture does not report it. `knowledge check
 When a capture of other text for the same note starts during a capture, the
 delivery record belongs to that one. The first capture leaves the record as it
 is, reports the true state of its own pointer, and adds a `warning` and
-`next_actions`. In a local capture, `journal_state` can then be null: the newest
-journal entry is the one of the other capture. Two local captures of the same
-text at the same time both succeed: one links the version, and the other one
-reports `noop`. When the pointer was withdrawn or restored between their
-starts, one of them can stop and ask you to repeat it. It does not change the
-records of the other one.
+`next_actions`. `journal_state` is the state of the captured text. In a local
+capture it is null when the newest journal entry is for another text. Two local
+captures of the same text at the same time both succeed: one links the version,
+and the other one reports `noop`. When the pointer was withdrawn or restored
+between their starts, one of them can stop and ask you to repeat it. It does
+not change the records of the other one.
 
 `knowledge reconcile` names the state of one note. It writes nothing without
 `--confirm`:
@@ -493,6 +501,16 @@ no pointer is live. A capture of an older withdrawn text reports `retired` and
 writes no file, and there is no token for it. To publish that content again,
 capture a changed text. A version that was restored with a token is not
 withdrawn any more.
+
+The record of a withdrawal is the retired pointer row, in its store and its
+namespace. After these steps the withdrawal is not known any more, and a
+capture publishes the old text again as an ordinary text:
+
+- **A namespace move.** It moves live rows only, so the withdrawal stays in the
+  old namespace.
+- **An export and an import into another store.** Each imported pointer row is
+  marked as not verified, and such a row does not count as a withdrawal.
+- **`purge` of the retired row.** It deletes the row.
 
 When a pointer is restored while a capture of new text runs, the restored
 pointer stays. The capture ends with `cas_stale`, and `knowledge retry` cannot

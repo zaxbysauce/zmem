@@ -160,15 +160,15 @@ def _canonical_form(text: str) -> bytes:
 def text_digests(content: bytes) -> frozenset[str]:
     """The digests these file bytes could get if their text were captured.
 
-    An editor may change line ends or the last newline, or add a byte order
-    mark.  A capture keeps a mark that it is given, so the text counts with
-    and without it.  Empty when the bytes are not UTF-8."""
+    An editor may change line ends or the last newline, or add or remove a
+    byte order mark.  A capture keeps a mark that it is given, so the text
+    counts with and without it.  Empty when the bytes are not UTF-8."""
     try:
-        return frozenset(
-            content_digest(_canonical_form(content.decode(codec)))
-            for codec in ("utf-8", "utf-8-sig"))
+        text = content.decode("utf-8-sig")
     except UnicodeDecodeError:
         return frozenset()
+    return frozenset(content_digest(_canonical_form(mark + text))
+                     for mark in ("", "\ufeff"))
 
 
 def canonical_content(text: str) -> bytes:
