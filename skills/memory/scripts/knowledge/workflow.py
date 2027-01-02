@@ -440,6 +440,36 @@ def _journal_quarantine(journal: KnowledgeJournal | None, *, target_id: str,
             else None)
 
 
+def _rival_steps(delivery, ref: str, namespace: str, digest: str, *,
+                 local: bool = True, failed: bool = False) -> dict[str, Any]:
+    """What ``_report_rival`` needs when a command for the text ``digest`` did
+    not write the delivery record.  Empty: a local capture of the same text
+    owns the record, and nothing is left to do.  ``failed``: the command did
+    not land its text."""
+    rival = delivery.get_intent(ref, namespace=namespace) or {}
+    unfinished = rival.get("state") in _STAKE_OPEN_STATES
+    if local and rival.get("digest") == digest:
+        return {"first": [], "then": [_REPEAT_THIS]} \
+            if failed and unfinished else {}
+    return {"first": [_REPEAT_OTHER] if unfinished else [],
+            "then": [_CAPTURE_AGAIN] if failed else []}
+
+
+def _report_rival(reply: dict[str, Any],
+                  recorded: dict[str, list[str]]) -> dict[str, Any]:
+    """Add to ``reply`` that another capture owns the delivery record.  Its
+    steps stay a sequence: first end the other capture, then the steps that
+    the reply already has, or else the general one."""
+    if recorded:
+        steps = reply.get("next_actions") or recorded["then"]
+        reply["warning"] = ("the delivery record of this note belongs to "
+                            "another capture and was not changed")
+        reply["next_actions"] = [
+            *(step for step in recorded["first"] if step not in steps),
+            *steps]
+    return reply
+
+
 # ---------------------------------------------------------------------------
 # notes that were changed outside zmem (#632)
 
@@ -1064,28 +1094,9 @@ def capture(*, target_id: str, logical_key: str, text: str,
         if written is not None:
             held = written
             return {}
-        rival = delivery.get_intent(ref, namespace=namespace) or {}
-        unfinished = rival.get("state") in _STAKE_OPEN_STATES
-        failed = state not in (*_STAKE_SPENT_STATES, "queued")
-        if mode == "local" and rival.get("digest") == document.digest:
-            return {"first": [], "then": [_REPEAT_THIS]} \
-                if failed and unfinished else {}
-        return {"first": [_REPEAT_OTHER] if unfinished else [],
-                "then": [_CAPTURE_AGAIN] if failed else []}
-
-    def _report_rival(reply: dict[str, Any],
-                      recorded: dict[str, list[str]]) -> dict[str, Any]:
-        """Add to ``reply`` that another capture owns the delivery record.
-        Its steps stay a sequence: first end the other capture, then the steps
-        that the reply already has, or else the general one."""
-        if recorded:
-            steps = reply.get("next_actions") or recorded["then"]
-            reply["warning"] = ("the delivery record of this note belongs to "
-                                "another capture and was not changed")
-            reply["next_actions"] = [
-                *(step for step in recorded["first"] if step not in steps),
-                *steps]
-        return reply
+        return _rival_steps(
+            delivery, ref, namespace, document.digest, local=mode == "local",
+            failed=state not in (*_STAKE_SPENT_STATES, "queued"))
 
     def _end_attempt(state: str, **changes: Any) -> dict[str, Any]:
         """Record that this attempt failed for good, and end its journal
@@ -1648,6 +1659,17 @@ def retry(*, target_id: str, logical_key: str,
         raise WorkflowError("local retry requires an open store")
     from knowledge.delivery import new_op_id  # noqa: PLC0415
 
+    def _edit_refusal(message: str, edit: _OutsideEdit) -> dict:
+        # A retry reads its own version back: when that is the edited file,
+        # the recorded text must be in its place again.
+        return _refusal(
+            "retry refused: %s; nothing linked" % message,
+            envelope=_edit_conflict(
+                edit, locator=locator, digest=digest, version=version,
+                then=("put the recorded text in its place and "
+                      if edit.locator == locator else "")
+                + "run knowledge retry again"))
+
     try:
         from knowledge.documents import open_target  # noqa: PLC0415
 
@@ -1655,6 +1677,9 @@ def retry(*, target_id: str, logical_key: str,
         reader = open_target(target)
         staked_bytes = reader.read(locator)
     except Exception as exc:  # noqa: BLE001 - typed, content-free
+        if isinstance(exc, OversizedError) and target.kind == "markdown":
+            edit = _OutsideEdit(locator, digest, None)
+            return _edit_refusal(str(edit), edit)
         return _refusal(
             "retry refused: the staked document could not be read back "
             "at %s (%s) — nothing linked" % (locator,
@@ -1662,10 +1687,12 @@ def retry(*, target_id: str, logical_key: str,
     import hashlib
 
     if hashlib.sha256(staked_bytes).hexdigest() != digest:
-        return _refusal(
-            "retry refused: the staked bytes at %s do not match the "
-            "recorded digest (target tampered or wrong locator); "
-            "nothing linked" % locator)
+        mismatch = ("the staked bytes at %s do not match the recorded digest "
+                    "(target tampered or wrong locator)" % locator)
+        if target.kind == "markdown":
+            return _edit_refusal(
+                mismatch, _OutsideEdit(locator, digest, staked_bytes))
+        return _refusal("retry refused: %s; nothing linked" % mismatch)
     op_id = new_op_id()
     store_knowledge = _storelib_knowledge()
 
@@ -1676,6 +1703,16 @@ def retry(*, target_id: str, logical_key: str,
             envelope={"pointer": {"status": "retired", "row_id": row_id},
                       "next_actions": [_retired_action(
                           conn, namespace, target_id, logical_key, row_id)]})
+
+    def _landed_reply(pointer: dict[str, Any]) -> dict[str, Any]:
+        # Other text can start at any time: the entry of a retry has ended.
+        return _report_rival(
+            {"ok": True, "completed": True, "queued": False,
+             "op_id": op_id, "retry_ref": original.seq, "pointer": pointer,
+             "journal_state": "applied",
+             "ref": ref, "target": target_id, "key": logical_key,
+             "namespace": namespace},
+            _rival_steps(delivery, ref, namespace, digest))
 
     withdrawn = retired = None
     # link_pointer reports a corrupt pointer itself.
@@ -1707,15 +1744,7 @@ def retry(*, target_id: str, logical_key: str,
         return _refusal("retry refused: the current note could not be "
                         "checked (%s); nothing linked" % exc)
     except _OutsideEdit as exc:
-        # A retry reads its own version back: when that is the edited file,
-        # the recorded text must be in its place again.
-        return _refusal(
-            "retry refused: %s; nothing linked" % exc,
-            envelope=_edit_conflict(
-                exc, locator=locator, digest=digest, version=version,
-                then=("put the recorded text in its place and "
-                      if exc.locator == locator else "")
-                + "run knowledge retry again"))
+        return _edit_refusal(str(exc), exc)
     except store_knowledge.KnowledgePointerWithdrawnError as exc:
         retired = store_knowledge.last_withdrawn_pointer(
             conn, namespace, target_id, logical_key, full_sha256=digest)
@@ -1767,15 +1796,9 @@ def retry(*, target_id: str, logical_key: str,
                                     if expected_row_id else None),
                 "retried": True, "reconciled_after_cas_stale": True,
             })
-            return {"ok": True, "completed": True, "queued": False,
-                    "op_id": op_id, "retry_ref": original.seq,
-                    "pointer": {"status": "noop",
-                                "row_id": landed.row_id,
-                                "version": version,
-                                "reconciled_after_cas_stale": True},
-                    "journal_state": "applied",
-                    "ref": ref, "target": target_id, "key": logical_key,
-                    "namespace": namespace}
+            return _landed_reply(
+                {"status": "noop", "row_id": landed.row_id,
+                 "version": version, "reconciled_after_cas_stale": True})
         return _refusal(
             "retry refused: the original stake (version %d) is still "
             "stale against the live pointer — %s" % (version, exc),
@@ -1808,14 +1831,8 @@ def retry(*, target_id: str, logical_key: str,
                             if expected_row_id else None),
         "retried": True,
     })
-    return {"ok": True, "completed": True, "queued": False,
-            "op_id": op_id, "retry_ref": original.seq,
-            "pointer": {"status": "applied",
-                        "row_id": landed.get("row_id"),
-                        "version": version},
-            "journal_state": "applied",
-            "ref": ref, "target": target_id, "key": logical_key,
-            "namespace": namespace}
+    return _landed_reply({"status": "applied", "row_id": landed.get("row_id"),
+                          "version": version})
 
 
 def _hub_pointer_for_read(http: Any, namespace: str, target_id: str,

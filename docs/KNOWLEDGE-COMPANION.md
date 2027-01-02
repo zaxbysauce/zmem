@@ -467,7 +467,9 @@ when the newest journal entry is for another text. Two local captures of the
 same text at the same time both succeed: one links the version, and the other
 one reports `noop`. When the pointer was withdrawn or restored
 between their starts, one of them can stop and ask you to repeat it. It does
-not change the records of the other one.
+not change the records of the other one. A local `knowledge retry` that lands
+adds the same `warning` and `next_actions` when a capture of other text owns
+the delivery record.
 
 `knowledge reconcile` names the state of one note. It writes nothing without
 `--confirm`:
