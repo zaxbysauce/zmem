@@ -692,9 +692,10 @@ actually assigned. An op of an earlier batch is found in `applied_ops` (issue
   memories, the ops of earlier batches.
 - The namespace and capability checks run on the memory that was found.
 - A dependency that is not committed gives `blocked`, and the queue entry is
-  retired with that receipt. It stays in the queue in two cases: its dependency
-  waits for a vector, or another flush committed the dependency while this flush
-  ran. The next flush sends it again. When the dependency was delivered before
+  retired with that receipt. It stays in the queue in three cases: its dependency
+  waits for a vector, another flush committed the dependency while this flush
+  ran, or the dependency itself stays in the queue for one of these reasons. The
+  next flush sends it again. When the dependency was delivered before
   this flush began, for example to another store or as another principal, the
   entry is retired.
 - A dependency that aged out of the queue file does not stop the flush. The hub
@@ -713,7 +714,8 @@ actually assigned. An op of an earlier batch is found in `applied_ops` (issue
   file) is refused with `invalid_operation`. The engine also refuses an empty one
   from another client, and applies the rest of the batch. The ops that depend on
   that op are `blocked`. An ID that nobody knows gives `blocked`.
-- A hub without this change finds only the ops of the same batch.
+- A hub without this change finds only the ops of the same batch. An op that
+  names an op of an earlier flush with `--depends-on` is `blocked` there.
 
 Capabilities (#281's deferred enforcement): `update`/`supersede`/
 `invalidate` require `mutate` (or `admin`) for non-legacy principals —

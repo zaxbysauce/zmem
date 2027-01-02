@@ -837,9 +837,13 @@ def mark_receipts(principal: str, receipts: list[Mapping[str, Any]],
             outcome = by_op.get(op_id, entry.get("receipt"))
             if isinstance(op_id, str) and isinstance(outcome, Mapping):
                 outcomes[op_id] = outcome
+        # An entry that an earlier marking kept, and that gets no answer here,
+        # stays too (issue #772). Entries without a receipt do not count, so a
+        # dependency cycle ends.
         retryable = {op_id for op_id, outcome in outcomes.items()
-                     if outcome.get("status") == "rejected"
-                     and outcome.get("error") == "vector_preparation_retry"}
+                     if op_id not in by_op
+                     or (outcome.get("status") == "rejected"
+                         and outcome.get("error") == "vector_preparation_retry")}
         blocked_children: dict[str, list[str]] = {}
         for entry in entries:
             op_id, dependency = entry.get("op_id"), entry.get("depends_on")
