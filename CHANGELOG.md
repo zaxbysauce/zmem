@@ -85,6 +85,17 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   ([#768](https://github.com/zaxbysauce/zmem/issues/768)). When a renewal is sent again,
   it reports a failed procedure retirement again and does not lose it.
 
+- **`store.py cutover compare` finds more differences** (issue #772).
+  - For PostgreSQL it compares column rights, grant options and row policies.
+    Server settings can no longer change a digest.
+  - A queued operation with an unknown status blocks the cutover. A lost old
+    link is reported as an unexpected difference, also when a newer link of the
+    same memory is intact.
+  - Work after the cut on a contradiction is uncertain work, not a difference
+    from before the cut. The same is true for an evidence link in SQLite.
+  - The format of a manifest changed, so a manifest from an earlier version is
+    refused. Write a new one with `cutover plan --manifest-out`.
+
 - **A secret rescan reaches installed procedures, and large queues get sent**
   ([#772](https://github.com/zaxbysauce/zmem/issues/772)):
   - `rescan-secrets --apply` moves an installed procedure out of use when one of
