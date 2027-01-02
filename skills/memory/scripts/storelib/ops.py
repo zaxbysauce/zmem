@@ -578,7 +578,7 @@ def _prepare_batch_embeddings(conn, ops, principal, effective, batch_types):
                 destination = args.get("namespace")
                 if destination and not _namespace_allowed(effective, str(destination)):
                     continue
-                target = _resolve_target(args, {})
+                target = _resolve_target(conn, principal, args, {})
                 if not target:
                     continue
                 content = _scrub(args.get("content", ""))
@@ -756,7 +756,8 @@ def apply_ops(conn: sqlite3.Connection, ops: list[dict[str, Any]],
                                 _target_namespace(conn, row["canonical_id"]) or ""):
                             recorded = row["canonical_id"]
                         if mutating:
-                            named = (_resolve_target(args, canonical)
+                            named = (_resolve_target(
+                                conn, principal, args, canonical)
                                      if isinstance(args, Mapping) else None)
                             if named and _namespace_allowed(
                                     effective,
@@ -786,7 +787,8 @@ def apply_ops(conn: sqlite3.Connection, ops: list[dict[str, Any]],
                     receipts.append(_receipt(op_id, kind, "rejected",
                                              error="bad_op"))
                     continue
-                if depends_on not in committed_ids:
+                if (depends_on not in committed_ids
+                        and _applied_row(conn, principal, depends_on) is None):
                     receipts.append(_receipt(
                         op_id, kind, "blocked",
                         error="dependency_not_committed"))
@@ -891,6 +893,7 @@ def apply_ops(conn: sqlite3.Connection, ops: list[dict[str, Any]],
                     op_id, kind, "rejected", error="invalid_type"))
                 continue
 
+            target_probe = None
             # 3b. Namespace scope for EVERY kind: the declared namespace
             # (add/capture) and the TARGET row's namespace (the mutation
             # kinds — a by-id op must not escape its row's scope). Checked
@@ -1006,7 +1009,7 @@ def apply_ops(conn: sqlite3.Connection, ops: list[dict[str, Any]],
                 # addresses a reserved source_ref, not a store row id.
                 pass
             else:
-                target_probe = _resolve_target(args, canonical)
+                target_probe = _resolve_target(conn, principal, args, canonical)
                 if target_probe and not _bindable(target_probe):
                     # No row has this id (issue #768).
                     receipts.append(_receipt(
@@ -1042,7 +1045,7 @@ def apply_ops(conn: sqlite3.Connection, ops: list[dict[str, Any]],
             try:
                 if index in preparation_errors:
                     raise preparation_errors[index]
-                receipt = _apply_one(conn, op_id, kind, args, canonical,
+                receipt = _apply_one(conn, op_id, kind, args, target_probe,
                                      prepared.get(index), changed)
                 conn.execute(f"RELEASE SAVEPOINT {savepoint}")
                 if receipt["status"] == "committed":
@@ -1203,14 +1206,35 @@ def _add_changed_source(conn, args: Any, memory_id: str, applied_at: str,
     return procedures.source_had_procedure(conn, memory_id, applied_at)
 
 
-def _resolve_target(args: Mapping[str, Any],
+def _applied_row(conn: sqlite3.Connection, principal: str,
+                 op_id: str) -> Optional[sqlite3.Row]:
+    """The ledger row of an op that THIS principal committed in an earlier
+    batch (issue #772). The op of another principal stays unknown."""
+    if not _bindable(op_id):
+        return None
+    return conn.execute(
+        "SELECT canonical_id FROM applied_ops"
+        " WHERE op_id=? AND principal=? AND status='committed'",
+        (op_id, principal or "")).fetchone()
+
+
+def _resolve_target(conn: sqlite3.Connection, principal: str,
+                    args: Mapping[str, Any],
                     canonical: Mapping[str, str]) -> Optional[str]:
-    """id_or_dep resolution for the mutation kinds: a concrete store id passes
-    through; an op_id resolves through the canonical map (post-dedup id)."""
+    """id_or_dep resolution for the mutation kinds: an op_id resolves through
+    the canonical map of this batch (post-dedup id), a concrete store id passes
+    through, and another op_id resolves through the ledger (issue #772). The
+    caller must check the namespace of the memory that this returns."""
     target = args.get("id_or_dep") or args.get("id") or ""
     if not isinstance(target, str) or not target:
         return None
-    return canonical.get(target, target)
+    if target in canonical:
+        return canonical[target]
+    row = _applied_row(conn, principal, target)
+    if (row is None or not row["canonical_id"]
+            or _target_namespace(conn, target) is not None):
+        return target
+    return row["canonical_id"]
 
 
 def _capture_mode(args: Mapping[str, Any]) -> str:
@@ -1223,9 +1247,12 @@ def _capture_mode(args: Mapping[str, Any]) -> str:
 
 def _apply_one(conn: sqlite3.Connection, op_id: str, kind: str,
                args: Mapping[str, Any],
-               canonical: Mapping[str, str], prepared_embedding=None,
+               target: Optional[str], prepared_embedding=None,
                changed: Optional[list[Any]] = None) -> dict[str, Any]:
-    """Apply one op; add the neighbour rows that it tagged to ``changed``."""
+    """Apply one op; add the neighbour rows that it tagged to ``changed``.
+
+    ``target`` is the memory of a mutating op. The caller has resolved and
+    checked it."""
     if kind == "knowledge_link":
         # PR1: the authoritative pointer CAS. The fields are revalidated
         # here (the admission block's check is the gate; this is the single
@@ -1290,7 +1317,6 @@ def _apply_one(conn: sqlite3.Connection, op_id: str, kind: str,
                         deduped=bool(getattr(result, "deduped", False)),
                         warning_codes=_loss_codes(result))
 
-    target = _resolve_target(args, canonical)
     if not target:
         return _receipt(op_id, kind, "rejected", error="target_missing")
 
