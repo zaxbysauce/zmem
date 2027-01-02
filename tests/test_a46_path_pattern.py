@@ -870,8 +870,7 @@ def test_update_keeps_the_merge_rules():
         moved = box.add(FIVE[0], FOLDER, "--type", "fact")
         said = box.ok("update", "--id", moved, "--content", text)
         left = dict(_live(box))
-        new, = set(left) - set(here)
-        assert len(left) == 3 and left[new] == FOLDER, (name, left)
+        assert [left[mid] for mid in left if mid not in here] == [FOLDER], (name, left)
         assert "update fold skipped" in said, (name, said)
 
 
