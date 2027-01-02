@@ -1,6 +1,7 @@
 """Transaction and authority checks for prepared batch embeddings."""
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import shutil
@@ -439,6 +440,295 @@ class OpsPreparedStagingTests(_PreparedOpsCase):
         self.assertEqual([r["status"] for r in second["receipts"]],
                          ["duplicate", "committed"])
         self.assertEqual(opqueue.pending("fleet"), [])
+
+
+class QueueAgainstTheEngineTests(_PreparedOpsCase):
+    """Issue #772 items 87, 88 and 89, with the real engine as the hub."""
+
+    def setUp(self):
+        super().setUp()
+        self.waits = set()  # texts whose vector cannot be prepared now
+        self.calls = []
+        prepare = self.write.prepare_embedding.side_effect
+
+        def prepare_or_wait(conn, content, **kwargs):
+            if content in self.waits:
+                raise self.preparation_unavailable("temporary")
+            return prepare(conn, content, **kwargs)
+
+        self.write.prepare_embedding.side_effect = prepare_or_wait
+
+    def _queue(self, content, depends_on=None):
+        return opqueue.enqueue("local", "add", {
+            "namespace": "project:ops-staged", "content": content},
+            depends_on=depends_on)["op_id"]
+
+    def _flush(self, after_answer=lambda: None, requests=99, principal=""):
+        """Flush to the engine, which stops to answer after some requests."""
+        test, sent = self, []
+
+        class Hub:
+            def apply_ops(self, batch, **_kwargs):
+                if len(sent) == requests:
+                    return {"ok": False, "reason": "hub-unreachable"}
+                sent.append([op["op_id"] for op in batch])
+                answer = {"ok": True, "receipts": test.ops.apply_ops(
+                    test.conn, batch, principal=principal,
+                    principal_lookup=lambda _name: test.principal,
+                    default_principal=test.principal)["receipts"]}
+                after_answer()
+                return answer
+
+        return sent, opqueue.flush("local", Hub())
+
+    def _outcomes(self):
+        return {e["op_id"]: (e["status"], e.get("receipt", {}).get("error"))
+                for e in opqueue._read_entries(opqueue.queue_path("local"))}
+
+    def _stored(self):
+        return sorted(row[0] for row in self.conn.execute(
+            "SELECT content FROM memory"))
+
+    def _age_out(self, op_id):
+        """Make one entry old, and let the next enqueue remove it."""
+        path = opqueue.queue_path("local")
+        rows = opqueue._read_entries(path)
+        for row in rows:
+            if row["op_id"] == op_id:
+                row["enqueued_at"] -= 8 * 86400
+        opqueue._write_entries(path, rows)
+
+    def test_a_child_goes_out_when_its_parent_left_the_queue_file(self):
+        """Item 87."""
+        parent = self._queue("Parent note about amber.")
+        child = self._queue("Child note about cobalt.", parent)
+        self.waits = {"Child note about cobalt."}
+        self._flush()
+        self.assertEqual(self._outcomes(), {
+            parent: ("committed", None),
+            child: ("pending", "vector_preparation_retry")})
+        self.waits.clear()
+        self._age_out(parent)
+        other = self._queue("Another note about walnut.")
+        self.assertEqual(list(self._outcomes()), [child, other])
+        sent, result = self._flush()
+        self.assertEqual((sent, result["ok"]), ([[child, other]], True))
+        self.assertEqual(self._outcomes(), dict.fromkeys(
+            (child, other), ("committed", None)))
+        self.assertEqual(len(self._stored()), 3)
+
+    def test_a_child_of_a_lost_parent_does_not_stop_the_queue(self):
+        """Item 87: the hub does not know the parent, so the child is final."""
+        parent = self._queue("Parent note about amber.")
+        child = self._queue("Child note about cobalt.", parent)
+        self.waits = {"Parent note about amber."}
+        self._flush()
+        self._age_out(parent)
+        other = self._queue("Another note about walnut.")
+        sent, result = self._flush()
+        self.assertEqual((sent, result["ok"]), ([[child, other]], True))
+        self.assertEqual(self._outcomes(), {
+            child: ("blocked", "dependency_not_committed"),
+            other: ("committed", None)})
+        self.assertEqual(self._stored(), ["Another note about walnut."])
+
+    def test_an_older_answer_does_not_end_a_child(self):
+        """Item 88: two flushes at once. The first one gets its answer while the
+        parent waits for a vector. The second one commits the parent and then
+        loses the hub. Only after that the first one writes its answer down."""
+        texts = ["Parent note about amber.", "Child note about cobalt.",
+                 "Last note about walnut."]
+        parent = self._queue(texts[0])
+        child = self._queue(texts[1], parent)
+        last = self._queue(texts[2], child)
+        self.waits = {texts[0]}
+
+        def second_flush():
+            self.waits.clear()
+            with patch.object(opqueue, "FLUSH_CHUNK", 1):
+                sent, _ = self._flush(requests=1)
+            self.assertEqual(sent, [[parent]])
+            self.assertEqual(self._outcomes()[parent], ("committed", None))
+
+        sent, _ = self._flush(after_answer=second_flush)
+        self.assertEqual(sent, [[parent, child, last]])
+        waiting = ("pending", "dependency_not_committed")
+        self.assertEqual(self._outcomes(), {
+            parent: ("committed", None), child: waiting, last: waiting})
+        sent, result = self._flush()
+        self.assertEqual(sent, [[parent, child, last]])
+        self.assertEqual([r["status"] for r in result["receipts"]],
+                         ["duplicate", "committed", "committed"])
+        self.assertEqual(self._outcomes(), dict.fromkeys(
+            (parent, child, last), ("committed", None)))
+        # No write was applied twice.
+        self.assertEqual(self._stored(), sorted(texts))
+        self.assertEqual(self.conn.execute(
+            "SELECT COUNT(*), COUNT(DISTINCT op_id) FROM applied_ops"
+        ).fetchone()[:], (3, 3))
+        self.assertEqual(self._flush(), ([], None))
+
+    def test_which_delivered_parent_keeps_a_blocked_child(self):
+        """Item 88: one that was pending when the flush read the queue. The
+        other flush can also get ``duplicate``."""
+        for status, was_pending, kept in (
+                ("committed", True, True), ("duplicate", True, True),
+                ("rejected", True, False),
+                ("committed", False, False), ("duplicate", False, False)):
+            case = f"{status} {was_pending}"
+            parent = self._queue(f"Parent note, {case}.")
+            child = self._queue(f"Child note, {case}.", parent)
+            opqueue.mark_receipts("local", [{"op_id": parent, "status": status}])
+            opqueue.mark_receipts("local", [{
+                "op_id": child, "status": "blocked",
+                "error": "dependency_not_committed"}],
+                pending_before={parent, child} if was_pending else {child})
+            self.assertEqual(self._outcomes()[parent][0], status)
+            self.assertEqual(self._outcomes()[child][0],
+                             "pending" if kept else "blocked", case)
+
+    def _three_flushes(self):
+        """The first flush gets its answer and is slow to write it down. The
+        second one commits the parent and loses the hub. The third one sends
+        the child, which waits for a vector, and then the last op. The first
+        answer is written down before the third flush marks the last op."""
+        texts = ["Parent note about amber.", "Child note about cobalt.",
+                 "Last note about walnut."]
+        parent = self._queue(texts[0])
+        child = self._queue(texts[1], parent)
+        last = self._queue(texts[2], child)
+        ids = [parent, child, last]
+        self.waits = {texts[0]}
+        older = self.apply(opqueue._sent_ops(opqueue.pending("local"), None))
+        self.assertEqual([r["status"] for r in older],
+                         ["rejected", "blocked", "blocked"])
+        self.waits = {texts[1]}
+        answers = []
+
+        def late():
+            answers.append(self._outcomes()[child])
+            if len(answers) == 2:
+                opqueue.mark_receipts("local", older, pending_before=set(ids))
+
+        with patch.object(opqueue, "FLUSH_CHUNK", 1):
+            self.assertEqual(self._flush(requests=1)[0], [[parent]])
+            self.assertEqual(self._flush(after_answer=late)[0],
+                             [[child], [last]])
+        self.assertEqual(answers, [
+            ("pending", None), ("pending", "vector_preparation_retry")])
+        waiting = ("pending", "dependency_not_committed")
+        self.assertEqual(self._outcomes(), {
+            parent: ("committed", None), child: waiting, last: waiting})
+        self.waits = set()
+        return texts, ids
+
+    def test_a_child_waits_while_its_parent_stays_in_the_queue(self):
+        """Item 88, with three flushes."""
+        texts, ids = self._three_flushes()
+        self.assertEqual(self._flush()[0], [ids])
+        self.assertEqual(self._outcomes(),
+                         dict.fromkeys(ids, ("committed", None)))
+        self.assertEqual(self._stored(), sorted(texts))
+        self.assertEqual(self._flush(), ([], None))
+
+    def test_a_child_ends_with_the_parent_it_waited_for(self):
+        """Item 88: no endless loop when the store forgot the first op."""
+        _texts, [parent, child, last] = self._three_flushes()
+        self._age_out(parent)
+        self._queue("Another note about velvet.")
+        self.conn.execute("DELETE FROM applied_ops")
+        self.conn.commit()
+        self._flush()
+        blocked = ("blocked", "dependency_not_committed")
+        self.assertEqual([self._outcomes()[op_id] for op_id in (child, last)],
+                         [blocked, blocked])
+        self.assertEqual(self._flush(), ([], None))
+
+    def test_ops_that_wait_for_each_other_end(self):
+        """Item 88: a damaged queue file must not stop the queue."""
+        first = self._queue("First note about amber.")
+        second = self._queue("Second note about cobalt.", first)
+        path = opqueue.queue_path("local")
+        rows = opqueue._read_entries(path)
+        rows[0]["depends_on"] = second
+        opqueue._write_entries(path, rows)
+        with patch.object(opqueue, "FLUSH_CHUNK", 1):
+            self.assertEqual(self._flush()[0], [[first], [second]])
+        self.assertEqual(self._outcomes(), dict.fromkeys(
+            (first, second), ("blocked", "dependency_not_committed")))
+        self.assertEqual(self._flush(), ([], None))
+
+    def test_a_chain_ends_in_separate_requests(self):
+        """Item 88: the parent went to another principal."""
+        parent = self._queue("Parent note about amber.")
+        self._flush(principal="p-a")
+        child = self._queue("Child note about cobalt.", parent)
+        last = self._queue("Last note about walnut.", child)
+        with patch.object(opqueue, "FLUSH_CHUNK", 1):
+            self.assertEqual(self._flush(principal="p-b")[0], [[child], [last]])
+        self.assertEqual([self._outcomes()[op_id][0] for op_id in (child, last)],
+                         ["blocked", "blocked"])
+        self.assertEqual(self._flush(principal="p-b"), ([], None))
+
+    def test_a_parent_is_not_sent_again_as_another_principal(self):
+        """Item 88: the ledger of the second principal has no parent."""
+        parent = self._queue("Parent note about amber.")
+        self._flush(principal="p-a")
+        child = self._queue("Child note about cobalt.", parent)
+        last = self._queue("Last note about walnut.", child)
+        sent, result = self._flush(principal="p-b")
+        self.assertEqual((sent, result["ok"]), ([[child, last]], True))
+        blocked = ("blocked", "dependency_not_committed")
+        self.assertEqual(self._outcomes(), {
+            parent: ("committed", None), child: blocked, last: blocked})
+        self.assertEqual(self._flush(principal="p-b"), ([], None))
+        self.assertEqual(self._stored(), ["Parent note about amber."])
+        self.assertEqual([tuple(row) for row in self.conn.execute(
+            "SELECT op_id, principal FROM applied_ops")], [(parent, "p-a")])
+
+    def test_two_flushes_of_the_same_rows_apply_them_once(self):
+        """Item 88: the second flush runs before the first one marks its rows."""
+        texts = ["Parent note about amber.", "Child note about cobalt."]
+        parent = self._queue(texts[0])
+        child = self._queue(texts[1], parent)
+        seen = []
+        self._flush(after_answer=lambda: seen.append(self._flush()))
+        [(sent, result)] = seen
+        self.assertEqual(sent, [[parent, child]])
+        self.assertEqual([r["status"] for r in result["receipts"]],
+                         ["duplicate", "duplicate"])
+        self.assertEqual({status for status, _ in self._outcomes().values()},
+                         {"duplicate"})
+        self.assertEqual(self._stored(), sorted(texts))
+
+    def test_an_empty_dependency_is_refused(self):
+        """Item 89: another client can send one."""
+        def op(op_id, text, **fields):
+            return self.ops.parse_ops_line(json.dumps({
+                "op_id": op_id, "op": "add", "args": {
+                    "namespace": "project:ops-staged", "content": text}, **fields}))
+
+        old = op("old", "An earlier note about granite.")
+        self.assertEqual(self.apply([old])[0]["status"], "committed")
+        self.preparations.clear()
+        got = self.apply([
+            op("empty", "A note about amber.", depends_on=""),
+            op("child", "A note about cobalt.", depends_on="empty"),
+            # An op that was applied before stays applied.
+            {**old, "depends_on": ""},
+            op("null", "A note about velvet.", depends_on=None),
+            op("good", "A note about walnut.")])
+        self.assertEqual([(r["status"], r.get("error")) for r in got], [
+            ("rejected", "invalid_operation"),
+            ("blocked", "dependency_not_committed"),
+            ("duplicate", None), ("committed", None), ("committed", None)])
+        # No vector is prepared for the refused op.
+        self.assertEqual([text for text, _worker in self.preparations], [
+            "A note about cobalt.", "A note about velvet.",
+            "A note about walnut."])
+        self.assertEqual(self._stored(), [
+            "A note about velvet.", "A note about walnut.",
+            "An earlier note about granite."])
 
 
 if __name__ == "__main__":

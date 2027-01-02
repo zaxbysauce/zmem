@@ -90,6 +90,12 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
+- **The queue of remote writes loses fewer writes and does not get stuck** ([#772](https://github.com/zaxbysauce/zmem/issues/772)):
+  - A write that is too large for one request to the hub is refused before it is queued, and the command or hook says so. A write of almost 4 MiB that does fit is now sent.
+  - `ops-enqueue --depends-on OP_ID` makes an operation wait for its parent. A later flush refuses it when the hub does not know that ID.
+  - A flush no longer stops when the parent of an operation has left the queue file. Two flushes at once no longer refuse an operation for good when one of them has committed its parent.
+  - The engine refuses an empty `depends_on` and applies the rest of the batch.
+
 - **A repeated queued operation returns its first result**
   ([#768](https://github.com/zaxbysauce/zmem/issues/768)). When a renewal is sent again,
   it reports a failed procedure retirement again and does not lose it.

@@ -38,15 +38,23 @@ _LINE_CAP = 200
 # flush chunks to that limit so a large backlog drains instead of wedging.
 FLUSH_CHUNK = 256
 # The hub refuses a request above 4 MiB, and its apply-ops an input above it
-# (issue #772). The reserve is for the envelope of the request, and for the type
-# and tags that ``flush`` writes into old captures after it has counted them.
-FLUSH_MAX_BYTES = 4 * 1024 * 1024 - 16 * 1024
+# (issue #772). A batch keeps a reserve for the envelope of the request, and for
+# the type and tags that ``_sent_ops`` writes into old captures.
+REQUEST_MAX_BYTES = 4 * 1024 * 1024
+FLUSH_MAX_BYTES = REQUEST_MAX_BYTES - 16 * 1024
 REFUSAL_STATUSES = ("rejected", "blocked")
 _OP_FIELDS = ("op_id", "op", "args", "depends_on", "client_seq")
 NAMESPACE_SECRET_LIKE = "namespace_secret_like"
 NAMESPACE_REFUSAL = ("the namespace looks like a credential; nothing was "
                      "queued. Give another namespace, for example with "
                      "--namespace")
+OPERATION_TOO_LARGE = "operation_too_large"
+# What a caller says when ``enqueue`` refuses an operation with this error.
+REFUSAL_TEXT = {
+    NAMESPACE_SECRET_LIKE: NAMESPACE_REFUSAL,
+    OPERATION_TOO_LARGE: ("the operation is too large for one request to the "
+                          "hub; nothing was queued. Split the text into "
+                          "shorter ones")}
 
 # Bootstrap sibling imports (host.py, redaction.py) the same way broker.py
 # does, so `import fleet.opqueue` works standalone.
@@ -319,7 +327,7 @@ def refusal_metadata(entry: Mapping[str, Any]) -> dict[str, str]:
     if error not in ("namespace_not_allowed", NAMESPACE_SECRET_LIKE,
                      "capability_denied", "dependency_not_committed",
                      "vector_preparation_retry", "invalid_operation",
-                     "operation_too_large",
+                     OPERATION_TOO_LARGE,
                      "principal_map_unavailable"):
         error = "operation_rejected"
     return {"op": op, "error": error}
@@ -601,6 +609,37 @@ def _sent_size(entry: Mapping[str, Any]) -> int:
     return len(line.encode("utf-8", "surrogatepass")) + len("\r\n")
 
 
+def _sent_ops(rows: list[dict[str, Any]], env=None) -> list[dict[str, Any]]:
+    """The queued rows as a request holds them."""
+    from capture_quality import remote_capture_enabled
+    ops = [{k: row.get(k) for k in _OP_FIELDS} for row in rows]
+    for op in ops if remote_capture_enabled(_source(env)) else ():
+        # An older hook queued the detector class as the type (#698). A
+        # masked namespace stays refused: it can name several projects.
+        args = op["args"] if isinstance(op["args"], dict) else {}
+        if (op["op"] == "capture" and args.get("signal") == "user"
+                and args.get("type") in ("auto", "explicit", "positive", "guardrail")
+                and "[REDACTED_" not in str(args.get("namespace"))):
+            op["args"] = {**args, "type": "lesson",
+                          "tags": "correction-" + args["type"]}
+    return ops
+
+
+def _too_large(entry: dict[str, Any], env=None) -> bool:
+    """True when the hub would refuse a request that holds only this entry."""
+    if _sent_size(entry) <= FLUSH_MAX_BYTES:
+        return False
+    [op] = _sent_ops([entry], env)
+    # The request of ``McpHttp.apply_ops``, with numbers that are not shorter.
+    request = {"jsonrpc": "2.0", "id": 99, "method": "tools/call", "params": {
+        "name": "apply_ops", "arguments": {
+            "ops": [op], "principal": "", "client_protocol": 1,
+            "deadline_ms": 99999}}}
+    body = json.dumps(request, ensure_ascii=False, separators=(",", ":"))
+    return max(len(body.encode("utf-8", "surrogatepass")),
+               _sent_size(op)) > REQUEST_MAX_BYTES
+
+
 def _refuse_undeliverable(principal: str, entries: list[dict[str, Any]],
                           env=None) -> bool:
     """Refuse the pending entries that can never reach the hub.
@@ -624,9 +663,9 @@ def _refuse_undeliverable(principal: str, entries: list[dict[str, Any]],
               or not deliverable({k: entry.get(k) for k in _OP_FIELDS})):
             receipts[op_id] = {"op_id": op_id, "status": "rejected",
                                "error": "invalid_operation"}
-        elif _sent_size(entry) > FLUSH_MAX_BYTES:
+        elif _too_large(entry, env):
             receipts[op_id] = {"op_id": op_id, "status": "rejected",
-                               "error": "operation_too_large"}
+                               "error": OPERATION_TOO_LARGE}
         elif isinstance(dependency, str) and dependency in receipts:
             receipts[op_id] = {"op_id": op_id, "status": "blocked",
                                "error": "dependency_not_committed"}
@@ -651,7 +690,8 @@ def enqueue(principal: str, op: str, args: Mapping[str, Any],
     A namespace that holds a credential is refused: the result has status
     ``rejected`` and error ``namespace_secret_like``, and nothing is written.
     This is not an exception, because a caller can answer an exception with a
-    local copy of the raw text."""
+    local copy of the raw text. An operation that no request can hold is refused
+    in the same way with ``operation_too_large`` (issue #772)."""
     if _namespace_has_credential(args):
         return {"op_id": uuid.uuid4().hex, "op": op, "status": "rejected",
                 "error": NAMESPACE_SECRET_LIKE, "expired_dropped": 0}
@@ -708,6 +748,9 @@ def enqueue(principal: str, op: str, args: Mapping[str, Any],
             "status": "pending",
             "enqueued_at": time.time(),
         }
+        if _too_large(entry, env):
+            return {"op_id": entry["op_id"], "op": op, "status": "rejected",
+                    "error": OPERATION_TOO_LARGE, "expired_dropped": 0}
         if dedup_key:
             entry["dedup_key"] = dedup_key
         max_bytes = _max_bytes(env)
@@ -768,9 +811,10 @@ def pending(principal: str, env=None) -> list[dict[str, Any]]:
 
 
 def mark_receipts(principal: str, receipts: list[Mapping[str, Any]],
-                  env=None) -> None:
+                  env=None, *, pending_before=frozenset()) -> None:
     """Update matching entries' status/receipt by op_id (locked atomic
-    rewrite; a torn tail is preserved, never deleted)."""
+    rewrite; a torn tail is preserved, never deleted). ``pending_before`` has
+    the IDs that were pending when the calling flush read the queue."""
     path = queue_path(principal, env)
     with _queue_lock(path):
         entries, torn = _read_file(path, strict=True)
@@ -793,9 +837,13 @@ def mark_receipts(principal: str, receipts: list[Mapping[str, Any]],
             outcome = by_op.get(op_id, entry.get("receipt"))
             if isinstance(op_id, str) and isinstance(outcome, Mapping):
                 outcomes[op_id] = outcome
+        # An entry that an earlier marking kept, and that gets no answer here,
+        # stays too (issue #772). Entries without a receipt do not count, so a
+        # dependency cycle ends.
         retryable = {op_id for op_id, outcome in outcomes.items()
-                     if outcome.get("status") == "rejected"
-                     and outcome.get("error") == "vector_preparation_retry"}
+                     if op_id not in by_op
+                     or (outcome.get("status") == "rejected"
+                         and outcome.get("error") == "vector_preparation_retry")}
         blocked_children: dict[str, list[str]] = {}
         for entry in entries:
             op_id, dependency = entry.get("op_id"), entry.get("depends_on")
@@ -806,7 +854,14 @@ def mark_receipts(principal: str, receipts: list[Mapping[str, Any]],
             if (outcome.get("status") == "blocked"
                     and outcome.get("error") == "dependency_not_committed"):
                 blocked_children.setdefault(dependency, []).append(op_id)
-        frontier = list(retryable)
+        # A second flush can commit the parent while this flush waits for its
+        # answer (issue #772). The next flush sends the child again. A parent
+        # that was delivered before this flush can belong to another principal
+        # or store, so there the answer is final.
+        frontier = [*retryable, *_entry_ids([
+            entry for entry in entries
+            if entry.get("status") in ("committed", "duplicate")
+        ]).intersection(pending_before)]
         while frontier:
             for child in blocked_children.get(frontier.pop(), ()):
                 if child not in retryable:
@@ -890,6 +945,7 @@ def flush(principal: str, http, env=None,
     if not rows:
         return None
     queue_ids = _entry_ids(all_entries)
+    pending_before = _entry_ids(rows)
     result: Optional[dict[str, Any]] = None
     # A transiently failed child can outlive its committed parent in the
     # pending view. Replay the exact ancestor operations so the hub rebuilds
@@ -923,13 +979,14 @@ def flush(principal: str, http, env=None,
                             queue_ids)
                     seen.add(dependency)
                     ancestor = entries_by_id.get(dependency)
-                    if (ancestor is not None
-                            and ancestor.get("status") in REFUSAL_STATUSES):
-                        # Refused in a flush that broke off before this row. The
-                        # hub now blocks the row; an error here would stop the
+                    if (ancestor is None
+                            or ancestor.get("status") in REFUSAL_STATUSES):
+                        # It aged out of the queue file, or it was refused in a
+                        # flush that broke off before this row. The hub looks in
+                        # its ledger and decides; an error here would stop the
                         # whole queue each time (issue #772).
                         break
-                    if ancestor is None or ancestor.get("status") not in (
+                    if ancestor.get("status") not in (
                             "pending", "committed", "duplicate"):
                         return _with_expired_total(
                             principal, env,
@@ -958,7 +1015,8 @@ def flush(principal: str, http, env=None,
                         principal, env,
                         {"ok": False, "error": "dependency_replay_too_large"},
                         queue_ids)
-                # Too large with its ancestors, so send the row alone. The hub
+                # Too large with its ancestors or for a batch, so send the row
+                # alone: ``_refuse_undeliverable`` checked that it fits. The hub
                 # finds a committed ancestor in its ledger (issue #772). An
                 # ancestor that is still pending was sent before this row and
                 # waits for a vector: ``mark_receipts`` then keeps both.
@@ -968,17 +1026,7 @@ def flush(principal: str, http, env=None,
                 chunk.append(entry)
                 included.add(entry.get("op_id"))
             start += 1
-        ops = [{k: row.get(k) for k in _OP_FIELDS} for row in chunk]
-        from capture_quality import remote_capture_enabled
-        for op in ops if remote_capture_enabled(_source(env)) else ():
-            # An older hook queued the detector class as the type (#698). A
-            # masked namespace stays refused: it can name several projects.
-            args = op["args"] if isinstance(op["args"], dict) else {}
-            if (op["op"] == "capture" and args.get("signal") == "user"
-                    and args.get("type") in ("auto", "explicit", "positive", "guardrail")
-                    and "[REDACTED_" not in str(args.get("namespace"))):
-                op["args"] = {**args, "type": "lesson",
-                              "tags": "correction-" + args["type"]}
+        ops = _sent_ops(chunk, env)
         chunk_deadline_ms = deadline_ms
         if absolute_deadline is not None:
             remaining_ms = int((absolute_deadline - time.monotonic()) * 1000)
@@ -994,7 +1042,8 @@ def flush(principal: str, http, env=None,
                 if isinstance(receipt, Mapping)
                 and receipt.get("status") in ("committed", "duplicate")
                 and isinstance(receipt.get("op_id"), str))
-            mark_receipts(principal, result.get("receipts") or [], env)
+            mark_receipts(principal, result.get("receipts") or [], env,
+                          pending_before=pending_before)
         else:
             break
     return _with_expired_total(principal, env, result, queue_ids)

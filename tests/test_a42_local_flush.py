@@ -535,8 +535,8 @@ class DependencyTest(LocalFlushBase):
         self.assertEqual(self._store_rows(tag), 0)
 
 
-class RemoteSizeTest(LocalFlushBase):
-    """Issue #772 item 61: the hub refuses a request above 4 MiB."""
+class RemoteHubBase(LocalFlushBase):
+    """A hub with a ledger and with both size limits of a real one."""
 
     LIMIT = 4 * 1024 * 1024
 
@@ -597,6 +597,10 @@ class RemoteSizeTest(LocalFlushBase):
         return [(e["status"], (e.get("receipt") or {}).get("error"))
                 for e in self.opqueue._read_entries(path)]
 
+
+class RemoteSizeTest(RemoteHubBase):
+    """Issue #772 item 61: the hub refuses a request above 4 MiB."""
+
     def test_a_queue_above_the_limit_is_sent_in_parts(self):
         ids = self._enqueue(240)
         # The flush also rewrites the type of these old captures.
@@ -631,6 +635,80 @@ class RemoteSizeTest(LocalFlushBase):
         sent, result = self._flush()
         self.assertEqual((result["ok"], sent), (True, [ids]))
         self.assertEqual(self._pending_ids(), [])
+
+    def _body_size(self, op):
+        """The bytes of a request with only this operation."""
+        request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                   "params": {"name": "apply_ops", "arguments": {
+                       "ops": [{k: op.get(k) for k in (
+                           "op_id", "op", "args", "depends_on", "client_seq")}],
+                       "principal": "", "client_protocol": 1,
+                       "deadline_ms": 60000}}}
+        return len(json.dumps(request, ensure_ascii=False,
+                              separators=(",", ":")).encode("utf-8"))
+
+    def _flush_one_of_size(self, size, change=lambda args: None):
+        """Queue an operation of this size and a small one, and flush them."""
+        path = self.opqueue.queue_path("local", self.env)
+        path.unlink(missing_ok=True)
+        ids = self._enqueue(2)
+        rows = [json.loads(line) for line in
+                path.read_text(encoding="utf-8").splitlines()]
+        change(rows[0]["args"])
+        rows[0]["args"]["content"] += "x" * (size - self._body_size(rows[0]))
+        self.assertEqual(self._body_size(rows[0]), size)
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows),
+                        encoding="utf-8")
+        sent, result = self._flush()
+        self.assertTrue(result["ok"], [len(part) for part in sent])
+        self.assertEqual(self._pending_ids(), [])
+        status, other = self._statuses()
+        self.assertEqual(other, ("committed", None))
+        return ids, sent, status
+
+    def test_an_operation_that_fits_alone_is_sent_alone(self):
+        """Issue #772 item 94."""
+        for room in (16 * 1024, 64):
+            ids, sent, status = self._flush_one_of_size(self.LIMIT - room)
+            self.assertEqual((sent, status),
+                             ([ids[:1], ids[1:]], ("committed", None)), room)
+
+    def test_an_operation_that_the_hub_refuses_is_not_sent(self):
+        """Issue #772 item 94: one sent anyway would stop each later flush."""
+        def many_parts(args):
+            args["parts"] = [0] * 2000  # the line for apply-ops has more spaces
+
+        def old_capture(args):
+            args["type"] = "guardrail"  # the flush adds a tag to it
+
+        for size, change in ((self.LIMIT + 1, lambda args: None),
+                             (self.LIMIT - 64, many_parts),
+                             (self.LIMIT - 8, old_capture)):
+            ids, sent, status = self._flush_one_of_size(size, change)
+            self.assertEqual((sent, status), (
+                [ids[1:]], ("rejected", "operation_too_large")), change)
+
+    def test_the_counted_request_is_the_one_that_the_client_sends(self):
+        from fleet import transport
+        calls = []
+
+        async def call(_url, _token, tool, arguments):
+            calls.append({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                          "params": {"name": tool, "arguments": arguments}})
+            return {"ok": True, "receipts": []}
+
+        http = transport.McpHttp(
+            url="http://hub.invalid/mcp", token="t", call_fn=call,
+            executor=transport.DeadlineExecutor(), deadline_s=7.0)
+        self._enqueue(1)
+        [entry] = self.opqueue.pending("local", self.env)
+        self.opqueue.flush("local", http, self.env)
+        sent = len(json.dumps(calls[0], ensure_ascii=False,
+                              separators=(",", ":")).encode("utf-8"))
+        for limit, refused in ((sent + 8, False), (sent - 1, True)):
+            with (mock.patch.object(self.opqueue, "REQUEST_MAX_BYTES", limit),
+                  mock.patch.object(self.opqueue, "FLUSH_MAX_BYTES", 1)):
+                self.assertIs(self.opqueue._too_large(entry, self.env), refused)
 
     def test_a_large_parent_does_not_stop_its_retried_child(self):
         [parent] = self._enqueue(1)
@@ -693,6 +771,159 @@ class RemoteSizeTest(LocalFlushBase):
             ("rejected", "namespace_not_allowed"),
             ("blocked", "dependency_not_committed"),
             ("committed", None), ("committed", None)])
+
+
+class RefusedBeforeTheQueueTest(LocalFlushBase):
+    """Issue #772 item 66: a write that can never be sent is not queued."""
+
+    LARGE = 4 * 1024 * 1024 + 1
+
+    def _args(self, size):
+        return {"type": "fact", "namespace": "user:global",
+                "content": "a42 " + "word " * (size // 5)}
+
+    def _queue_bytes(self):
+        path = self.opqueue.queue_path("local", self.env)
+        return path.read_bytes() if path.exists() else b""
+
+    def test_a_write_that_is_too_large_is_not_queued(self):
+        self._enqueue(1)
+        before = self._queue_bytes()
+        for _repeat in range(2):
+            entry = self.opqueue.enqueue("local", "add", self._args(self.LARGE),
+                                         env=self.env, dedup_key="a" * 64)
+            self.assertEqual((entry["status"], entry.get("error")),
+                             ("rejected", "operation_too_large"))
+        self.assertEqual(self._queue_bytes(), before)
+        entry = self.opqueue.enqueue("local", "add", self._args(1_000_000),
+                                     env=self.env, dedup_key="a" * 64)
+        self.assertEqual(entry["status"], "pending")
+
+    def test_ops_enqueue_says_that_the_write_is_too_large(self):
+        import argparse
+        from storelib import cli as cli_mod
+        out, err = io.StringIO(), io.StringIO()
+        # No shell can give an argument of this size.
+        with redirect_stdout(out), redirect_stderr(err):
+            code = cli_mod._cmd_ops_enqueue(argparse.Namespace(
+                principal=None, op="add", dedup_key=None, depends_on=None,
+                args_json=json.dumps(self._args(self.LARGE)), json=True))
+        self.assertEqual((code, out.getvalue()), (2, ""))
+        self.assertIn("too large", err.getvalue())
+        self.assertIn("nothing was queued", err.getvalue())
+        self.assertNotIn("namespace", err.getvalue())
+        self.assertEqual(self._queue_bytes(), b"")
+
+    def test_a_remote_add_says_that_the_write_is_too_large(self):
+        env = dict(self.env, ZMEM_REMOTE_URL="http://127.0.0.1:9/mcp")
+        del env["ZMEM_STORE"]
+        r = subprocess.run(
+            [sys.executable, "-X", "utf8", str(STORE_PY), "add", "--type", "fact",
+             "--namespace", "user:global", "--content", "-"],
+            input=self._args(self.LARGE)["content"], capture_output=True,
+            text=True, encoding="utf-8", cwd=str(SCRIPTS_DIR), timeout=120, env=env)
+        self.assertEqual((r.returncode, r.stdout), (2, ""), r.stderr[-400:])
+        self.assertIn("too large", r.stderr)
+        self.assertNotIn("namespace", r.stderr)
+        self.assertEqual(self.opqueue.pending("local", env), [])
+
+
+class DependsOnOptionTest(RemoteHubBase):
+    """Issue #772 item 84: ``ops-enqueue --depends-on``."""
+
+    def _cli(self, op, args, depends_on=None):
+        return subprocess.run(
+            [sys.executable, "-X", "utf8", str(STORE_PY), "ops-enqueue",
+             "--op", op, "--args", json.dumps(args), "--json",
+             *([] if depends_on is None else ["--depends-on", depends_on])],
+            capture_output=True, text=True, encoding="utf-8",
+            cwd=str(SCRIPTS_DIR), timeout=120, env=self.env)
+
+    def _queue_cli(self, op, args, depends_on=None):
+        r = self._cli(op, args, depends_on)
+        self.assertEqual(r.returncode, 0, r.stderr[-400:])
+        return json.loads(r.stdout)["op_id"]
+
+    def _add(self, text, depends_on=None, kind="fact"):
+        return self._queue_cli("add", {
+            "type": kind, "namespace": "user:global", "content": text}, depends_on)
+
+    def test_a_child_waits_while_its_parent_is_tried_again(self):
+        parent = self._add("a42 parent amber")
+        child = self._queue_cli("update", {
+            "id_or_dep": parent, "content": "a42 parent corrected"}, parent)
+        self.answers[parent] = "vector_preparation_retry"
+        self._flush()
+        self.assertEqual(self._pending_ids(), [parent, child])
+        self.answers.clear()
+        sent, _ = self._flush()
+        self.assertEqual(sent, [[parent, child]])
+        self.assertEqual(self._statuses(), [("committed", None)] * 2)
+
+    def test_each_kind_of_dependency(self):
+        from storelib import cli as cli_mod
+        applied = self._add("a42 applied amber")
+        refused = self._add("a42 refused cobalt", kind="no-such-type")
+        self.assertEqual(self._flush_cli().returncode, 0)
+        parent = self._add("a42 parent walnut")
+        blocked = ("blocked", "dependency_not_committed")
+        want = {
+            self._add("a42 first granite", applied): ("committed", None),
+            self._add("a42 second copper", parent): ("committed", None),
+            self._add("a42 third velvet", refused): blocked,
+            self._add("a42 fourth marble", "0123456789abcdef" * 2): blocked,
+            self._add("a42 fifth saffron"): ("committed", None)}
+        out = io.StringIO()
+        with (redirect_stdout(out),
+              mock.patch.object(self.opqueue, "FLUSH_CHUNK", 1)):
+            self.assertEqual(
+                cli_mod._cmd_ops_flush(None, mock.Mock(local=True)), 0)
+        got = {rc["op_id"]: (rc["status"], rc.get("error"))
+               for rc in json.loads(out.getvalue())["receipts"]}
+        self.assertEqual(got.pop(parent), ("committed", None))
+        self.assertEqual(got, want)
+        self.assertEqual(self._pending_ids(), [])
+
+    def test_a_child_ends_when_its_parent_went_to_a_hub(self):
+        """Item 88: the local store does not know the parent."""
+        parent = self._add("a42 parent amber")
+        self._flush()
+        self._add("a42 child cobalt", parent)
+        self.assertEqual(self._flush_cli().returncode, 0)
+        self.assertEqual(self._statuses(), [
+            ("committed", None), ("blocked", "dependency_not_committed")])
+        self.assertEqual(self._flush()[0], [])
+
+    def test_an_older_local_answer_does_not_end_a_child(self):
+        """Item 88, for ``ops-flush --local``: another flush commits the parent
+        while this one waits for apply-ops."""
+        from storelib import cli as cli_mod
+        parent = self._add("a42 parent amber")
+        child = self._add("a42 child cobalt", parent)
+        last = self._add("a42 last walnut", child)
+
+        def older_answer(*_args, **_kwargs):
+            self.opqueue.mark_receipts(
+                "local", [{"op_id": parent, "status": "committed"}], self.env)
+            return subprocess.CompletedProcess([], 0, json.dumps({"receipts": [
+                {"op_id": parent, "status": "rejected",
+                 "error": "vector_preparation_retry"},
+                *({"op_id": op_id, "status": "blocked",
+                   "error": "dependency_not_committed"}
+                  for op_id in (child, last))]}), "")
+
+        with (redirect_stdout(io.StringIO()),
+              mock.patch.object(subprocess, "run", older_answer)):
+            self.assertEqual(
+                cli_mod._cmd_ops_flush(None, mock.Mock(local=True)), 0)
+        self.assertEqual(self._pending_ids(), [child, last])
+
+    def test_a_dependency_that_is_no_id_is_refused(self):
+        for value in ("", "  "):
+            r = self._cli("supersede", {"id_or_dep": "x", "reason": "old"}, value)
+            self.assertEqual((r.returncode, r.stdout), (2, ""), r.stderr)
+            self.assertIn("--depends-on must be an operation ID", r.stderr)
+        self.assertEqual(self._pending_ids(), [])
 
 
 class TwoStoresOneDataFolderTest(LocalFlushBase):

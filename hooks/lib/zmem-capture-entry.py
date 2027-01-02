@@ -141,7 +141,9 @@ def main() -> int:
             if entry.get("status") == "rejected":
                 print(json.dumps({"ok": False, "retryable": False,
                                   "reason": entry.get("error"),
-                                  "hint": "Set ZMEM_NAMESPACE to another project name."}))
+                                  "hint": "The text is too large to send to the hub. Nothing was stored; send a shorter text."
+                                  if entry.get("error") == "operation_too_large"
+                                  else "Set ZMEM_NAMESPACE to another project name."}))
                 return 0
             print(json.dumps({"ok": True, "op_id": entry.get("op_id"),
                               "status": "pending", "queue": "ops",

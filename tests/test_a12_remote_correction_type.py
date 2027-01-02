@@ -491,6 +491,62 @@ def test_credential_in_a_namespace_is_refused_and_not_written():
         assert _traces(client, TOKEN_BODY) == []
 
 
+# Above 4 MiB. Three bytes for each character, because masking takes longer for
+# more characters. It still fits in the queue file (10 MiB).
+LARGE = REMEMBER + (" " + "\u4e2d" * 20) * 69_000 + " end of the note"
+
+
+def test_a_large_correction_that_evicts_an_item_names_both():
+    """Issue #772 item 66: the local queue was full."""
+    client, _hub_dir = _case("too-large-full")
+    env = _client_env(client)
+    _run_hook(_local(env), PLAIN)
+    [path] = client.glob("queue/*.json")
+    [item] = json.loads(path.read_text(encoding="utf-8"))
+    path.write_text(json.dumps([
+        {**item, "id": f"old-{i}", "dedup_key": f"key-{i}", "type": "auto",
+         "explicit_correction": False,
+         "timestamp": f"2026-10-01T00:{i // 60:02}:{i % 60:02}Z"}
+        for i in range(100)]), encoding="utf-8")
+    output = _run_hook(env, LARGE)
+    assert "too large to send to the hub" in output, output[:400]
+    assert "kept in the local correction queue" in output, output[:400]
+    assert "evicted queue item old-0" in output, output[:400]
+    kept = json.loads(path.read_text(encoding="utf-8"))
+    assert len(kept) == 100, len(kept)
+    assert [i["id"] for i in kept[:-1]] == [f"old-{i}" for i in range(1, 100)]
+    assert kept[-1]["message"].endswith(" end of the note")
+
+
+def test_a_correction_that_is_too_large_is_not_lost_silently():
+    """Issue #772 item 66: the hub would refuse it, so it is not queued."""
+    large = LARGE
+    client, _hub_dir = _case("too-large")
+    env = _client_env(client)
+    # This hook keeps the text in the local queue, and says so.
+    output = _run_hook(env, large)
+    assert "too large" in output, output[:400]
+    assert "local correction queue" in output, output[:400]
+    assert _queued(env) == [], len(_queued(env))
+    kept = _files_with(client, " end of the note")
+    assert len(kept) == 1, kept
+
+    client, _hub_dir = _case("too-large-entry")
+    env = _client_env(client)
+    done = _run_python(env, [DEEPSEEK_ENTRY], json.dumps({
+        "kind": "correction", "text": large, "session": SESSION,
+        "namespace": NS}))
+    answer = json.loads(done.stdout)
+    hint = answer.pop("hint", "")
+    assert answer == {"ok": False, "retryable": False,
+                      "reason": "operation_too_large"}, answer
+    assert "too large" in hint and "ZMEM_NAMESPACE" not in hint, hint
+    assert _queued(env) == [], len(_queued(env))
+    # Another correction still goes through.
+    _run_hook(env, PLAIN)
+    assert len(_queued(env)) == 1, _queued(env)
+
+
 def test_retention_refusal_is_for_a_credential_in_remote_mode_only():
     client, _hub_dir = _case("retain-normal")
     answer, _error = _run_driver(_client_env(client), NS)
@@ -688,6 +744,38 @@ console.log(JSON.stringify(seen));
     assert secret not in done.stdout + done.stderr
     leaked = _files_with(root, secret)
     assert leaked == [], leaked
+
+
+def test_deepseek_plugin_reports_a_correction_that_is_too_large():
+    """Issue #772 item 66."""
+    client, _hub_dir = _case("plugin-too-large")
+    done = _run_plugin(client.parent, _client_env(client), r"""
+const handlers = {};
+const ctx = {on: (n, f) => { (handlers[n] ??= []).push(f); },
+             tools: {register: () => {}}};
+const m = await import(process.argv[1]);
+await m.plugin(ctx);
+const state = globalThis.__zmemDsPluginState;
+const text = 'No, always use the project setting.'
+  + (' ' + '\u4e2d'.repeat(20)).repeat(69000);
+for (const turn of [1, 2]) {
+  state.lastCaptureResult = null;
+  await handlers['agent/pre-step'][0]({agent: {id: 'one'}, messages: []},
+    async () => ({kind: 'enter', messages: [{source: {kind: 'user'},
+      content: [{type: 'text', text}]}]}));
+  const until = Date.now() + 30000;
+  while (!state.lastCaptureResult && Date.now() < until)
+    await new Promise(r => setTimeout(r, 50));
+}
+console.log(JSON.stringify(state.lastCaptureResult));
+""")
+    result = json.loads(done.stdout.strip().splitlines()[-1])
+    assert result and result["reason"] == "operation_too_large", result
+    assert result["retryable"] is False, result
+    lines = [line for line in done.stderr.splitlines()
+             if "capture refused" in line]
+    assert len(lines) == 1 and "too large" in lines[0], done.stderr[-400:]
+    assert "ZMEM_NAMESPACE" not in lines[0], lines
 
 
 _TWO_STOPS = """
