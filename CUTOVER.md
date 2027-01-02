@@ -332,9 +332,12 @@ To return to v20 (`restore` of an older client refuses a v21 destination, also w
    backup still has its text, because `purge --scrub-backups` searches only the
    backup folder. The restored store does not know these purges either. The ids
    are in the table `purged_id` of the store from step 2, with the time in
-   `purged_at`; leave out the entries that say `evidence`. Run
-   `store.py purge --id <id>` with the older version, one command for each id.
-   The refusal `unknown id(s)` means that the backup does not have that row.
+   `purged_at`; leave out the entries that say `evidence`. Read the table with
+   an SQLite tool in read-only mode, because the older version refuses that
+   store. Run `store.py purge --id <id>` with the older version, one command for
+   each id. The refusal `unknown id(s)` means that the backup does not have that
+   row. If the purge refuses because of another namespace, check the rows that it
+   names and repeat it with `--allow-cross-namespace`.
 5. Only then start the clients and the hub. The backup file still has the purged
    text: delete it when you do not need it any more.
 
