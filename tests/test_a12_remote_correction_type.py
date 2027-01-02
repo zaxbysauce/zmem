@@ -493,8 +493,9 @@ def test_credential_in_a_namespace_is_refused_and_not_written():
 
 def test_a_correction_that_is_too_large_is_not_lost_silently():
     """Issue #772 item 66: the hub would refuse it, so it is not queued."""
-    # Four bytes for each character: the masking takes longer for more of them.
-    large = REMEMBER + (" " + "\U0001F600" * 8) * 128_000 + " end of the note"
+    # Three bytes for each character, because masking takes longer for more
+    # characters. It still fits in the queue file (10 MiB).
+    large = REMEMBER + (" " + "\u4e2d" * 20) * 69_000 + " end of the note"
     client, _hub_dir = _case("too-large")
     env = _client_env(client)
     # This hook keeps the text in the local queue, and says so.
@@ -731,7 +732,7 @@ const m = await import(process.argv[1]);
 await m.plugin(ctx);
 const state = globalThis.__zmemDsPluginState;
 const text = 'No, always use the project setting.'
-  + (' ' + '\u{1F600}'.repeat(8)).repeat(128000);
+  + (' ' + '\u4e2d'.repeat(20)).repeat(69000);
 for (const turn of [1, 2]) {
   state.lastCaptureResult = null;
   await handlers['agent/pre-step'][0]({agent: {id: 'one'}, messages: []},
