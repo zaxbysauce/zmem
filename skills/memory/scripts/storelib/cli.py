@@ -4345,10 +4345,11 @@ def _bounded_preview_page(conn, args, *, scopes=None, hybrid=None,
         if args.cmd == "recall" and diagnostics:
             page_context["diagnostics"] = capture["diagnostics"]
         if expand:
-            from storelib.query_expansion import largest, settle
-            expansion = capture["diagnostics"]["expansion"]
-            page_context["diagnostics"] = {
-                **capture["diagnostics"], "expansion": largest(expansion, ordered)}
+            from storelib.query_expansion import page_reports
+            base = capture["diagnostics"]
+            reports = page_reports(base["expansion"], ordered)
+            page_context["diagnostics"] = lambda rows, end: {
+                **base, "expansion": reports(rows, end)}
         if args.cmd == "list":
             result = response_budget.render_page_stream(
                 candidates, options, seek_factory=seek_candidates, **page_context,
@@ -4361,12 +4362,6 @@ def _bounded_preview_page(conn, args, *, scopes=None, hybrid=None,
             raise response_budget.BudgetError("unavailable", action="retry") from None
         if (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino):
             raise response_budget.BudgetError("stale_cursor", action="restart")
-        if expand:
-            # Which rows fit is known only now.
-            seen = ordered[:len(ordered) - result["omitted_count"]]
-            result["diagnostics"] = {
-                **capture["diagnostics"],
-                "expansion": settle(expansion, result["results"], seen)}
         return result
     finally:
         conn.rollback()

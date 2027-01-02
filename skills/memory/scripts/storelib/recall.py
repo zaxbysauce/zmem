@@ -5186,6 +5186,9 @@ def _recall_memory_impl(
         # so a head that never reached the fence suppresses zero rows.
         # Contested heads are delivered but never trusted for suppression.
         results = _suppress_represented_by_head_ns(results, fence_id)
+        if bridge is not None:
+            from storelib.query_expansion import keep_ordinary_bridge
+            results = keep_ordinary_bridge(diagnostic_run.expansion, results)
         # v11 (issue #61, 6.3): bump ONLY the query-matched rows — expansion
         # neighbors joined via `bump_ids` capture above, before expansion.
         # Issue #769: and only those that the caller gets, so not a row that

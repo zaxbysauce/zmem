@@ -149,7 +149,11 @@ class _Query:
                    for whole, names in self.anchors.values())
 
     def found(self, rows: list[dict]) -> dict[str, set[str]]:
-        """Which units each row holds. An identifier must be there literally."""
+        """Which units each row holds, by the rule of ordinary recall.
+
+        A word also matches a longer word that starts with it: the index has
+        no stemmer. An identifier must be there literally.
+        """
         held: dict[str, set[str]] = {row["id"]: set() for row in rows}
         for unit, expression, terms in self.units:
             phrase = " " in unit
@@ -304,14 +308,17 @@ def _bridge(query: _Query, results: list[dict], window: int | None, slots: int,
     return incomplete("no_eligible_bridge")
 
 
-def _outcome(report: dict, seen: list[dict]) -> dict:
+# What the report needs to speak about the final rows. The caller does not get it.
+_PRIVATE = ("query", "answer", "rows_before_bridge")
+_LINK_FIELDS = ("link_relation", "link_of", "link_score", "contested_link")
+
+
+def _outcome(report: dict, held: dict[str, set[str]] | None) -> dict:
     """The bridge report about the rows that the caller has got so far."""
     bridge, query = report["bridge"], report.get("query")
     if query is None:
         return bridge
-    try:
-        held = query.found([row for row in seen if not row.get("withheld_for_secret")])
-    except sqlite3.Error:
+    if held is None:
         return {"status": "incomplete", "reason": "search_failed"}
     answer = set().union(*(units for mid, units in held.items() if mid in report["answer"]))
     missing = [unit for unit in query.unit_names if unit not in answer]
@@ -331,42 +338,72 @@ def _outcome(report: dict, seen: list[dict]) -> dict:
     return {**outcome, "only_in_other_rows": others} if others else outcome
 
 
-def settle(report: dict, rows: list[dict], seen: list[dict] | None = None) -> dict:
-    """The report about ``rows``, the rows that the caller really gets.
+def page_reports(report: dict, ordered: list[dict]):
+    """A function that makes the report of one page of ``ordered``.
 
     Later stages and the page limits can still drop a row, so the claims are
-    made last. ``seen`` also has the rows of the earlier pages, which are not
-    lost.
+    made for the rows that the caller really gets. The function takes these
+    rows and the place in ``ordered`` where the page ends. The rows of the
+    earlier pages are not lost: they count as shown.
     """
     from storelib.inject import estimate_tokens
 
-    seen = rows if seen is None else seen
-    shown, reached = {row["id"]: row for row in rows}, {row["id"] for row in seen}
-    settled = {key: value for key, value in report.items() if key not in ("query", "answer")}
-    settled["recovered"] = [item for item in report["recovered"] if item["id"] in shown]
-    settled["not_shown"] += sum(item["id"] not in reached for item in report["recovered"])
-    settled["bridge"] = bridge = _outcome(report, seen)
-    added = [bridge["id"]] if bridge.get("id") in shown else []
-    if "original_ranks" in report:
-        settled["original_ranks"] = ranks = {
-            mid: rank for mid, rank in report["original_ranks"].items() if mid in shown}
-        added += [item["id"] for item in settled["recovered"]
-                  if ranks[item["id"]] is None
-                  or ranks[item["id"]] > report.get("page_rows", ranks[item["id"]])]
-    settled["added_tokens"] = sum(
-        estimate_tokens(shown[mid].get("content") or "") for mid in added)
-    return settled
-
-
-def largest(report: dict, rows: list[dict]) -> dict:
-    """A report that is not smaller than the one of any page, to measure a page."""
-    settled = settle(report, rows)
+    held: dict[str, set[str]] | None = {}
     if "query" in report:
-        units = report["query"].unit_names
-        settled.update(not_shown=MAX_CANDIDATES, bridge={
-            **report["bridge"], "status": "incomplete", "reason": "no_eligible_bridge",
-            "missing_terms": units, "found_terms": [], "only_in_other_rows": units})
+        try:
+            held = report["query"].found(
+                [row for row in ordered if not row.get("withheld_for_secret")])
+        except sqlite3.Error:
+            held = None
+
+    def settled(rows: list[dict], end: int) -> dict:
+        shown, reached = {row["id"]: row for row in rows}, {row["id"] for row in ordered[:end]}
+        page = {key: value for key, value in report.items() if key not in _PRIVATE}
+        page["recovered"] = [item for item in report["recovered"] if item["id"] in shown]
+        page["not_shown"] += sum(item["id"] not in reached for item in report["recovered"])
+        page["bridge"] = bridge = _outcome(report, held and {
+            mid: units for mid, units in held.items() if mid in reached})
+        # A recovered row behind the first page can also be the bridge.
+        added = {bridge["id"]} if bridge.get("id") in shown else set()
+        if "original_ranks" in report:
+            page["original_ranks"] = ranks = {
+                mid: rank for mid, rank in report["original_ranks"].items() if mid in shown}
+            added |= {item["id"] for item in page["recovered"]
+                      if ranks[item["id"]] is None
+                      or ("page_rows" in report
+                          and ranks[item["id"]] > report["page_rows"])}
+        page["added_tokens"] = sum(
+            estimate_tokens(shown[mid].get("content") or "") for mid in added)
+        return page
+
     return settled
+
+
+def settle(report: dict, rows: list[dict]) -> dict:
+    """The report about ``rows``, if they are the whole answer."""
+    return page_reports(report, rows)(rows, len(rows))
+
+
+def keep_ordinary_bridge(report: dict, results: list[dict]) -> list[dict]:
+    """Put the bridge back in its ordinary place if its parent has gone.
+
+    A belief head can replace the parent after the bridge was chosen. Without
+    ``--expand`` the row would still be in the answer, so it must not get lost.
+    """
+    before, bridge = report.get("rows_before_bridge"), report["bridge"]
+    row = next((row for row in results if row["id"] == bridge.get("id")), None)
+    if before is None or row is None or any(
+            other["id"] == row["link_of"] for other in results):
+        return results
+    for key in _LINK_FIELDS:
+        row.pop(key, None)
+    report["bridge"] = {"status": "incomplete", "reason": "no_eligible_bridge",
+                        "missing_terms": bridge["missing_terms"]}
+    report["answer"].add(row["id"])
+    results = [other for other in results if other is not row]
+    results.insert(max((place for place, other in enumerate(results, 1)
+                        if other["id"] in before), default=0), row)
+    return results
 
 
 def expand_results(conn: sqlite3.Connection, query_text: str, results: list[dict], *,
@@ -387,6 +424,7 @@ def expand_results(conn: sqlite3.Connection, query_text: str, results: list[dict
     report: dict = {"terms": [], "recovered": [], "not_shown": 0}
     if page is not None:
         report["page_rows"] = page
+    ordinary = {row["id"]: row for row in results}
     try:
         query = _Query(conn, query_text, namespaces)
         if query.cut:
@@ -405,8 +443,9 @@ def expand_results(conn: sqlite3.Connection, query_text: str, results: list[dict
                     results[place] = own.pop(0)
                 end = places[-1] + 1 if places else 0
                 results[end:end] = own
+                # A later page also shows its rows, so each row has an entry.
                 report["original_ranks"] = {
-                    row["id"]: ranks.get(row["id"]) for row in results[:page]}
+                    row["id"]: ranks.get(row["id"]) for row in results}
         report["bridge"], bridge = _bridge(
             query, results, page, link_slots, deadline, **eligible)
     except sqlite3.Error:
@@ -414,7 +453,14 @@ def expand_results(conn: sqlite3.Connection, query_text: str, results: list[dict
         return results, None, {
             **report, "error": "search_failed",
             "bridge": {"status": "incomplete", "reason": "search_failed"}}
+    report.update(query=query)
     if bridge is not None:
-        results = [row for row in results if row["id"] != bridge["id"]]
-    report.update(query=query, answer={row["id"] for row in results})
+        # An ordinary row keeps its checked source and its halved confidence.
+        bridge = {**ordinary.get(bridge["id"], bridge),
+                  **{key: bridge[key] for key in _LINK_FIELDS}}
+        ids = [row["id"] for row in results]
+        if bridge["id"] in ids:
+            report["rows_before_bridge"] = set(ids[:ids.index(bridge["id"])])
+            results = [row for row in results if row["id"] != bridge["id"]]
+    report["answer"] = {row["id"] for row in results}
     return results, bridge, report
