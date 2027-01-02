@@ -36,11 +36,12 @@ scope takes precedence over successful scopes in the summary. The existing
 `--explain --json` debugger also includes the lane summary.
 
 Rows report `support.kind` as `direct`, `prior_only`, `linked_context`, or
-`unmeasured`. With `--expand`, a row can also have `reviewed_term`. These annotations describe retrieval evidence. The
-`provenance` object separates a recorded source reference from observed source
-availability. An unchecked reference has `unknown` availability. It also reports
-live file integrity where observed, linked evidence limitations, and a next step.
-Even a matching live source hash does not verify the claim in a memory.
+`unmeasured`. With `--expand`, `support.kind` can also be `reviewed_term`.
+These annotations describe retrieval evidence. The `provenance` object separates
+a recorded source reference from observed source availability. An unchecked
+reference has `unknown` availability. It also reports live file integrity where
+observed, linked evidence limitations, and a next step. Even a matching live
+source hash does not verify the claim in a memory.
 
 SQLite Hermes `recall` and `recall_preview` accept `diagnostics: true`.
 Hermes omits observations from cross-project candidate searches and reports
@@ -60,28 +61,51 @@ combine with `--for-injection`, `--explain`, `--as-of` or
 Reviewed terms are the aliases of one entity. An ordinary write gives an entity
 one alias. Join two names of the same kind with `entity-list`, then
 `entity-merge --from <entity-id> --to <entity-id> --confirm`. A merge has no
-undo. Recall uses the aliases only if a live memory of the searched namespaces
-names the entity. It learns nothing from queries.
+undo. Recall uses an alias only if a live memory of the searched namespaces names
+the entity and one holds that alias. It learns nothing from queries.
 
-- At most two rows that hold a reviewed term move up or join the answer. If the
-  query has an identifier such as `RFC-418`, the row must hold it too. The
+- At most two rows that hold a reviewed term move up or join the answer. The
   row limits do not change. A row moves down, and can leave the answer, only if
   it holds no identifier and no reviewed phrase of the query, and fewer of its
   words. That includes a row that only the vector search found.
+- If the query has identifiers such as `RFC-418` or `parse_config`, such a row
+  must hold each of them. A reviewed name replaces an identifier only if it is
+  another name of exactly that identifier (`parse_config`, now `load_config`).
+  If the identifier is one word of a longer reviewed phrase (`RFC-418 landing
+  train`, now `merge queue`), the row must still hold it.
+- With `--include-global` or without `--namespace`, these rows and the aliases
+  come only from the project, and its row limit stays. Other namespaces keep
+  their rows, so a `user:global` memory is not found by a reviewed name.
+  `--legacy-unscoped` uses all namespaces as one.
 - If no row holds some word of the query, at most one linked memory that holds
-  it joins the answer. It takes one of the `--link-budget` rows. It must be live,
-  valid, in the namespace of its parent, and not contradicted.
+  it joins the answer, in addition to the two rows above. It takes one of the
+  `--link-budget` rows. Its link can have any relation except `contradicts`, so
+  also `updates`, `extends` and `derives`. The memory must be live, valid, in
+  the namespace of its parent, above the confidence floor, and not contradicted.
 
-`diagnostics.expansion` reports `terms`, `recovered`, `original_ranks` (the rank
-without `--expand`, or null), `not_shown`, `added_tokens` and `bridge`. Bridge
-`status` is `not_needed`, `added` with the stored `edge`, or `incomplete` with a
-`reason`: `row_budget`, `deadline`, `no_eligible_bridge`, `not_in_response` or
-`search_failed`. `incomplete` means that the answer does not cover
-`missing_terms`. An `added` bridge covers `found_terms`, and the other
-`missing_terms` stay open. `terms_cut` says that an entity has more aliases than
-recall used. `error` says that the extra search stopped (`deadline` or
-`search_failed`). The report counts toward the response budget. A new step does
-not start after 0.5 seconds of extra work.
+These checks are only for the rows that the option adds. Ordinary linked rows do
+not pass them, so a memory that the bridge refuses can still be in the answer, as
+it is without `--expand`.
+
+`diagnostics.expansion` reports `terms`, `recovered`, `not_shown`,
+`added_tokens` and `bridge`. If a row was recovered, `original_ranks` gives the
+rank of each row without `--expand`, or null. A preview page also has
+`page_rows`, its `--limit`. The report of a page lists the recovered rows of that
+page. For `not_shown` and `bridge`, the rows of the earlier pages count as shown.
+
+Bridge `status` is `not_needed`, `added` with the stored `edge`, or `incomplete`
+with a `reason`: `row_budget`, `deadline`, `no_eligible_bridge`,
+`not_in_response` or `search_failed`. `incomplete` means that the answer does not
+cover `missing_terms`; a row that is withheld for a credential covers nothing. An
+`added` bridge covers `found_terms`, and the other `missing_terms` stay open.
+`only_in_other_rows` names the missing words that an ordinary linked row, or
+another row without the checks of a bridge, holds.
+
+`terms_cut` says that the searched memories hold more aliases than recall used
+(8). `error` says that the extra search stopped (`deadline` or `search_failed`).
+The report counts toward the response budget. The extra work has a limit of 0.5
+seconds. Recall checks it before the search for reviewed terms and before the
+search for a bridge. It does not stop a search that runs.
 
 ## Automatic capture backlog
 

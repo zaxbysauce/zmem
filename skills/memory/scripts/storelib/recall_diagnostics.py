@@ -22,7 +22,6 @@ class RecallDiagnostics:
         self.lexical_measurement_failed: set[str] = set()
         self.source_checks: dict[str, str] = {}
         self.expansion: dict | None = None  # issue #635, only when opted in
-        self.expansion_window = 0
 
     def observe(self, lane: str, state: str) -> None:
         self.states[lane].add(state)
@@ -44,8 +43,9 @@ class RecallDiagnostics:
         }
         if self.expansion is not None:
             from storelib.query_expansion import settle
-            envelope["expansion"] = settle(
-                self.expansion, rows, window=self.expansion_window)
+            # A caller that shows pages settles the report itself, page by page.
+            envelope["expansion"] = (self.expansion if "page_rows" in self.expansion
+                                     else settle(self.expansion, rows))
         return envelope
 
     def _support(self, row: dict) -> dict:

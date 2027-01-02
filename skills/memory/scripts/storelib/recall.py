@@ -4876,25 +4876,43 @@ def _recall_memory_impl(
     # below (#114: popularity rewards query-MATCHED rows only).
     bump_ids = [r["id"] for r in results
                 if not r.get("_graph_arrival_only")]
-    # Issue #635 (opt-in): after the capture above, so a recovered row or a
-    # bridge earns no use count. A bridge takes one of the linked rows.
+    # Issue #635 (opt-in): a recovered row, a bridge and a row that lost its
+    # place earn no use count. A bridge takes one of the linked rows.
     bridge = None
     if expand_rows is not None and diagnostic_run is not None:
         from storelib.query_expansion import expand_results
-        searched = ns_list
+        plain_ids = {row["id"] for row in results}
+        # Only the project tier recovers rows, inside its own row limit.
+        own, slots = ns_list, limit
         if scopes is not None:
-            shared = _expand_namespace_aliases(conn, GLOBAL_NAMESPACE)
-            searched = [ns for ns in ns_list if ns not in shared] or ns_list
-        window = expand_rows if expand_rows < limit else max(limit, len(results))
-        diagnostic_run.expansion_window = window
+            own = _scoped_namespaces(conn, scopes, include_global=False)[0]["project"]
+            slots = (scoped_slots or _DEFAULT_TIER_SLOTS)["project"]
         results, bridge, diagnostic_run.expansion = expand_results(
-            conn, query, results, namespaces=searched,
-            vocabulary=ns_list and [*ns_list, *(global_ns_list or [])],
-            window=window,
-            link_slots=link_budget if link_hops >= 1 else 0,
+            conn, query, results, namespaces=own if slots > 0 else [], slots=slots,
+            page=expand_rows or None, link_slots=link_budget if link_hops >= 1 else 0,
             min_confidence=min_confidence, now_iso=_epoch_to_inject_iso(now_epoch),
             refuse={*(exclude_ids or ()), *card_suppressed},
         )
+        for row in [*results, *([bridge] if bridge else [])]:
+            if row["id"] in plain_ids:
+                continue
+            if scopes is not None and row is not bridge:
+                row["tier"] = "project"
+            # No tier search has checked the source file of a new row.
+            row.update(stale=False, _stale_note="")
+            if row["source_hash"] and row["source_ref"].startswith("file:"):
+                current = _source_hash(row["source_ref"])
+                check = ("unavailable" if not current else
+                         "matched" if current == row["source_hash"] else "changed")
+                if diagnostic_run.disclose_source_status:
+                    diagnostic_run.source_checks[row["id"]] = check
+                if check == "changed":
+                    row.update(
+                        confidence=round(row["confidence"] * 0.5, 3), stale=True,
+                        _stale_note=" [STALE SOURCE — source file changed since extraction]")
+        recovered = {item["id"] for item in diagnostic_run.expansion["recovered"]}
+        matched = {row["id"] for row in results} - recovered
+        bump_ids = [mid for mid in bump_ids if mid in matched]
         if bridge is not None:
             link_budget -= 1
             card_suppressed = {*card_suppressed, bridge["id"]}
@@ -7060,7 +7078,9 @@ def recall_memory(
     a search of all namespaces, inside ``limit``. None sets no such bound.
 
     ``expand_rows`` (issue #635) opts in to reviewed terms and one cited bridge
-    for a caller that shows this many rows. None, the default, adds nothing.
+    for a caller that shows pages of this many rows, or all rows if it is 0.
+    The caller of a page also settles ``diagnostics.expansion`` for it. None,
+    the default, adds nothing.
     """
     if expand_rows is not None and (
             not diagnostics or as_of or unscoped_global_limit is not None):
