@@ -43,6 +43,7 @@ import json
 import sqlite3
 import subprocess
 import sys
+import threading
 import unittest
 import uuid
 from pathlib import Path
@@ -954,6 +955,105 @@ class WithdrawalWindowTests(unittest.TestCase):
                     self.assertEqual(reply["next_actions"],
                                      ["repeat this capture"])
 
+    def _follow(self, reply, text):
+        """Do what each reply says, until ``text`` is live."""
+        aside = "to keep the pending version: move the edited file to " \
+            "another name, then "
+        for _ in range(6):
+            if reply["ok"]:
+                break
+            step = (reply.get("next_actions") or [reply.get("error")])[-1]
+            if step.startswith(aside):
+                path = self.env.vault.joinpath(
+                    *reply["conflict"]["locator"].split("/"))
+                os.replace(path, path.with_name("my-edit.md"))
+                step = step[len(aside):]
+            if step == "run knowledge retry":
+                reply = self._run(workflow.retry)
+            else:
+                self.assertEqual(step, self.REPEAT, reply)
+                reply = self._save(text)
+        self.assertTrue(reply["ok"], reply)
+        self.assertEqual(self._live().full_sha256, self._digest(text))
+        self.assertIs(self._save(text)["unchanged"], True)
+
+    def test_steps_when_the_same_text_has_another_stake(self):
+        """The first capture staked the live row.  Then the row is withdrawn,
+        and the other capture stakes "no pointer" and stops.  Each way in
+        which the first one can fail leaves the records to the other one."""
+        for status, window in (("cas_stale", "link_pointer"),
+                               ("edit", "prepare_link_pointer_embedding"),
+                               ("conflict", "link_pointer")):
+            with self.subTest(status=status):
+                self._fresh()
+                path = self._note_path(self._save(NOTE_V1))
+                kept = []
+
+                def event(_status=status, _path=path, _kept=kept):
+                    self._end_pointer()
+                    self._stopped_before_link(NOTE_V2)
+                    _kept.append((self._intent(), self.env.journal.entries()))
+                    if _status == "edit":
+                        _path.write_bytes(b"typed in an editor\n")
+                    if _status == "conflict":
+                        raise store_knowledge.KnowledgePointerConflict("test")
+
+                with self._meanwhile(window, self._once(event)):
+                    reply = self._save(NOTE_V2)
+                self.assertEqual(reply["pointer"]["status"],
+                                 "conflict" if status == "edit" else status)
+                self.assertEqual(
+                    (self._intent(), self.env.journal.entries()), kept[0],
+                    "the records of the other capture were changed")
+                self.assertIn("another capture", reply["warning"])
+                self._follow(reply, NOTE_V2)
+                self.assertEqual(self._live().version, 2)
+
+    def test_same_text_goes_on_after_the_first_one_ended(self):
+        """The same start, but the other capture does not stop: it links when
+        the first one has ended."""
+        self._fresh()
+        self._save(NOTE_V1)
+        first_staked, other_staked = threading.Event(), threading.Event()
+        link, ended = store_knowledge.link_pointer, []
+
+        def first_capture():
+            conn = _open_rw(self.env.store_path)
+            try:
+                ended.append(workflow.capture(
+                    **self.WHO, mode="local", conn=conn, text=NOTE_V2,
+                    config=self.env.config(), journal=self.env.journal,
+                    delivery=self.env.delivery))
+            finally:
+                conn.close()
+
+        first = threading.Thread(target=first_capture, daemon=True)
+
+        def late(*args, **kwargs):
+            if threading.current_thread() is first:
+                first_staked.set()
+                other_staked.wait(60)
+            else:
+                other_staked.set()
+                first.join(60)
+            return link(*args, **kwargs)
+
+        with mock.patch.object(store_knowledge, "link_pointer", late):
+            first.start()
+            self.assertTrue(first_staked.wait(60))
+            self._end_pointer()
+            try:
+                other = self._save(NOTE_V2)
+            finally:
+                other_staked.set()
+                first.join(60)
+        self.assertEqual((other["ok"], other["version"]), (True, 2), other)
+        self.assertEqual(other["journal_state"], "applied")
+        self.assertNotIn("warning", other)
+        self.assertEqual(ended[0]["pointer"]["status"], "cas_stale")
+        self._follow(ended[0], NOTE_V2)
+        self.assertEqual(self._live().version, 2)
+
     def test_same_text_staked_again_before_a_restore(self):
         """Both captures saw the withdrawal, and the other one wrote the
         stake again.  Each reply names a step that the journal accepts."""
@@ -1042,6 +1142,56 @@ class WithdrawalWindowTests(unittest.TestCase):
                 elif len(steps) > 1 or status == "cas_stale":
                     self.assertEqual(self._lands(NOTE_V1), 3)
 
+    def test_other_text_starts_between_two_journal_records(self):
+        """The entry of a repeated text has ended, so the other capture can
+        record its own one at any moment.  The live pointer is reported."""
+        for state in ("doc_verified", "pointer_queued", "applied"):
+            with self.subTest(before=state):
+                self._fresh()
+                self._note_path(self._save(NOTE_V1)).unlink()
+                event = self._once(
+                    lambda: self._stopped_before_link(NOTE_V2))
+                mark = self.env.journal.mark
+
+                def late(_state=state, _event=event, _mark=mark, **kwargs):
+                    if kwargs["state"] == _state:
+                        _event()
+                    return _mark(**kwargs)
+
+                with mock.patch.object(self.env.journal, "mark", late):
+                    reply = self._save(NOTE_V1)
+                self.assertEqual((reply["ok"], reply["pointer"]["status"]),
+                                 (True, "noop"), reply)
+                self.assertIsNone(reply["journal_state"])
+                self.assertEqual(reply["next_actions"], [self.OTHER])
+                self.assertEqual(self._latest().state, "pointer_queued")
+                self.assertEqual(self._lands(NOTE_V2), 2)
+
+    def test_ended_entry_of_this_text_is_not_passed_over(self):
+        """An entry that somebody quarantined during the capture stops it,
+        also when other text was recorded after that."""
+        for then_other_text in (False, True):
+            with self.subTest(then_other_text=then_other_text):
+                self._fresh()
+
+                def event(_other=then_other_text):
+                    self.env.journal.mark(
+                        **self.WHO, namespace="user:global",
+                        state="quarantined")
+                    if _other:
+                        self._stopped_before_link(NOTE_V2)
+
+                mark, event = workflow._journal_mark, self._once(event)
+
+                def late(*args, _mark=mark, _event=event, **kwargs):
+                    _event()
+                    return _mark(*args, **kwargs)
+
+                with mock.patch.object(workflow, "_journal_mark", late), \
+                        self.assertRaises(workflow.WorkflowError):
+                    self._save(NOTE_V1)
+                self.assertIsNone(self._live(), "a stopped text was linked")
+
     def test_record_of_another_capture_after_the_link_landed(self):
         """The same text landed first, and then another text started."""
         def land_then_stake():
@@ -1093,6 +1243,7 @@ class WithdrawalWindowTests(unittest.TestCase):
                 self.assertEqual(self._intent(), kept[0],
                                  "the record was replaced")
                 self.assertIn("another capture", reply["warning"])
+                self.assertIsNone(reply["journal_state"])
                 aside = path.with_name("my-edit.md")
                 if ended:
                     self.assertEqual(reply["next_actions"], [
@@ -1117,9 +1268,10 @@ class WithdrawalWindowTests(unittest.TestCase):
         path = self._note_path(self._save(NOTE_V1))
         self._stopped_before_link(NOTE_V3)
         path.write_bytes(b"typed in an editor\n")
-        for text in (NOTE_V3, NOTE_V2):
+        for text, state in ((NOTE_V3, "pointer_queued"), (NOTE_V2, None)):
             reply = self._save(text)
-            self.assertEqual(reply["pointer"]["status"], "conflict")
+            self.assertEqual((reply["pointer"]["status"],
+                              reply["journal_state"]), ("conflict", state))
         self.assertEqual(reply["next_actions"],
                          [self.MOVE, self.OTHER, self.REPEAT])
         os.replace(path, path.with_name("my-edit.md"))

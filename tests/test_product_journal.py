@@ -473,29 +473,33 @@ BOM = "\ufeff"
 
 
 def _only_a_mark(world: _World) -> None:
-    """A save that only adds a byte order mark has no new text.
+    """A save that only adds or removes a byte order mark has no new text.
     The same holds for a save that only changes line ends."""
-    for number, same in enumerate((BOM + V1, V1.replace("\n", "\r\n"),
-                                   BOM + V1.replace("\n", "\r\n"))):
+    for number, (recorded, same) in enumerate((
+            (V1, BOM + V1), (V1, V1.replace("\n", "\r\n")),
+            (V1, BOM + V1.replace("\n", "\r\n")),
+            (BOM + V1, V1), (BOM + V1, V1.replace("\n", "\r\n")))):
         key = "mark-%d" % number
-        note = world.publish(key, V1)
+        note = world.publish(key, recorded)
         world.path(note).write_bytes(same.encode("utf-8"))
         report = world.state(key)
         assert (report["state"], report["note"]) == ("edited", "edited")
         before = world.records()
-        reply = world.capture(key, V1)
-        _assert_conflict(reply, note=note, expected=V1, found=same,
-                         pending=V1, version=1, published=False)
+        reply = world.capture(key, recorded)
+        _assert_conflict(reply, note=note, expected=recorded, found=same,
+                         pending=recorded, version=1, published=False)
         assert world.records() == before, "a refusal wrote something"
         for actions in (report["next_actions"], reply.body["next_actions"]):
             assert len(actions) == 1 and "to keep the edit" not in actions[0]
         assert world.publish(key, V2, "advanced")["version"] == 2
 
     # With a real edit too, the text can be captured with or without it.
-    for number, text in enumerate((BOM + EDIT, EDIT)):
+    for number, (saved, text) in enumerate((
+            (BOM + EDIT, BOM + EDIT), (BOM + EDIT, EDIT),
+            (EDIT, BOM + EDIT))):
         key = "mark-edit-%d" % number
         note = world.publish(key, V1)
-        world.path(note).write_bytes((BOM + EDIT).encode("utf-8"))
+        world.path(note).write_bytes(saved.encode("utf-8"))
         before = world.records()
         assert world.capture(key, V2).code == 1
         assert world.records() == before, "a refusal wrote something"
@@ -1015,13 +1019,15 @@ def _steps_name_the_namespace(_world: _World) -> None:
 
 
 def _documented_steps(world: _World, key: str, *, store_dir=None,
-                      namespace: str = NAMESPACE) -> _Reply:
-    """Run the snippet of the companion guide as it is printed there."""
+                      namespace: str = NAMESPACE, digest=None) -> _Reply:
+    """Run the snippet of the companion guide as it is printed there.  Its
+    first step reads the digest from the preview."""
+    digest = digest or world.state(key)["journal"]["digest"]
     code = _guide_steps().split("```python\n")[1].split("```")[0]
     for name, value in (("<scripts-dir>", str(SCRIPTS_DIR)),
                         ("<store-dir>", str(store_dir or world.root)),
                         ("<target>", TARGET), ("<key>", key),
-                        ("<namespace>", namespace)):
+                        ("<namespace>", namespace), ("<digest>", digest)):
         assert name in code, name
         code = code.replace(name, value)
     script = world.root / "free_key.py"
@@ -1039,6 +1045,7 @@ def _wrong_names(world: _World) -> None:
     before = world.snapshot()
     failures = []
     for wrong, said in (({"namespace": "project:other"}, "no journal entry"),
+                        ({"digest": _sha(V2)}, "for another text"),
                         ({"store_dir": empty}, "no journal file")):
         reply = _documented_steps(world, key, **wrong)
         (world.root / "free_key.py").unlink()
@@ -1065,12 +1072,16 @@ def _lost_text(world: _World) -> None:
     freed = _documented_steps(world, key)
     assert freed.code == 0, freed.err[-1500:]
     assert world.journal(key)[-1][1:] == ("quarantined", _sha(V1))
+    # The lost text turns up: it has to wait for another text.
+    assert world.capture(key, V1).code == 2
+    assert world.knowledge("retry", key).code == 1
     world.publish(key, V2)
     assert world.state(key)["state"] == "current"
     # A second run changes nothing: the newest entry is complete.
     before = world.records()
     assert _documented_steps(world, key).code != 0
     assert world.records() == before
+    world.publish(key, V1, "advanced")
 
     # The file is there: its text completes the stopped publication.
     key = "lost-not"
