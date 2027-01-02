@@ -21,6 +21,7 @@ class RecallDiagnostics:
         self.states: dict[str, set[str]] = {lane: set() for lane in _LANES}
         self.lexical_measurement_failed: set[str] = set()
         self.source_checks: dict[str, str] = {}
+        self.expansion: dict | None = None  # issue #635, only when opted in
 
     def observe(self, lane: str, state: str) -> None:
         self.states[lane].add(state)
@@ -34,17 +35,26 @@ class RecallDiagnostics:
                 continue
             row["support"] = self._support(row)
             row["provenance"] = self._provenance(row)
-        return {
+        envelope = {
             "lanes": {
                 lane: next((state for state in _PRECEDENCE if state in seen), "deferred")
                 for lane, seen in self.states.items()
             },
         }
+        if self.expansion is not None:
+            from storelib.query_expansion import settle
+            # A caller that shows pages settles the report itself, page by page.
+            envelope["expansion"] = (self.expansion if "page_rows" in self.expansion
+                                     else settle(self.expansion, rows))
+        return envelope
 
     def _support(self, row: dict) -> dict:
         if (row.get("_graph_arrival_only") or row.get("link_of")
                 or row.get("unfold_of")):
             return {"kind": "linked_context"}
+        ranks = (self.expansion or {}).get("original_ranks", {})
+        if row["id"] in ranks and ranks[row["id"]] is None:
+            return {"kind": "reviewed_term"}
         if (row.get("_temporal_arrival_only")
                 or any((row.get(key) or 0) > 0 for key in ("_rel_lex", "_rel_cos", "_rel_ent"))):
             return {"kind": "direct"}
