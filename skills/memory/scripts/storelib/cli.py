@@ -4327,6 +4327,11 @@ def _bounded_preview_page(conn, args, *, scopes=None, hybrid=None,
                             now=now, ranking_time=ranking_time, measure=measure)
         if args.cmd == "recall" and diagnostics:
             page_context["diagnostics"] = capture["diagnostics"]
+        if expand:
+            from storelib.query_expansion import largest, settle
+            expansion = capture["diagnostics"]["expansion"]
+            page_context["diagnostics"] = {
+                **capture["diagnostics"], "expansion": largest(expansion, ordered)}
         if args.cmd == "list":
             result = response_budget.render_page_stream(
                 candidates, options, seek_factory=seek_candidates, **page_context,
@@ -4340,11 +4345,11 @@ def _bounded_preview_page(conn, args, *, scopes=None, hybrid=None,
         if (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino):
             raise response_budget.BudgetError("stale_cursor", action="restart")
         if expand:
-            from storelib.query_expansion import settle
+            # Which rows fit is known only now.
+            seen = ordered[:len(ordered) - result["omitted_count"]]
             result["diagnostics"] = {
-                **result["diagnostics"],
-                "expansion": settle(result["diagnostics"]["expansion"],
-                                    result["results"], window=args.limit)}
+                **capture["diagnostics"],
+                "expansion": settle(expansion, result["results"], seen)}
         return result
     finally:
         conn.rollback()
@@ -9433,7 +9438,7 @@ def main(*, lean: bool = False):
                 _read_cli_or_report_value_error(
                     recall_memory, conn, query=args.query, namespace=args.namespace,
                     **({"diagnostics": True} if args.diagnostics else {}),
-                    **({"expand_rows": args.limit} if args.expand else {}),
+                    **({"expand_rows": 0} if args.expand else {}),
                     scopes=scoped_cli_scopes,
                     _authorized_namespaces=(
                         frozenset(args.authorized_namespace)
