@@ -352,14 +352,15 @@ class ProcedureLifecycleTests(unittest.TestCase):
             self.assertNotIn("zmem-healthy", stderr)
         self.assertEqual(sorted(skills.rglob("*")), before)
 
-    @unittest.skipUnless(hasattr(os, "mkfifo"), "needs named pipes")
     def test_rescan_does_not_wait_for_a_named_pipe(self) -> None:
+        # Windows has no mkfifo. A directory is also not a regular file.
+        make = getattr(os, "mkfifo", os.mkdir)
         command, env, _db, _procedure_id, _installed = self._seed_cli_installed_procedure()
         paths = []
         for folder, name in (("zmem-pipe", "SKILL.md"), ("zmem-pipe-2", procedures.MANIFEST_NAME)):
             path = self.root / "promoted" / folder
             path.mkdir(parents=True)
-            os.mkfifo(path / name)
+            make(path / name)
             paths.append(str(path))
         (self.root / "promoted" / "zmem-pipe-2" / "SKILL.md").write_text(
             "A skill of the user.\n", encoding="utf-8")
