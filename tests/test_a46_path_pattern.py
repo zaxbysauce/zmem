@@ -788,6 +788,32 @@ def test_import():
     assert box.pattern(rule) == "db/**" and "kept its own" in done.stderr, done.stderr
 
 
+def test_strict_limit():
+    """Each record counts, also a repeated one."""
+    from storelib import schema, sync
+    source = Box()
+    rule = source.add(RULE, FOLDER)
+    records = _export(source)
+    mark = [r for r in records if r.get("kind") == "memory_path_pattern"]
+    box = Box()
+    own = box.add(FIVE[0])
+    path = box.root / "import.jsonl"
+    limit = len(records) + 2
+    for repeats, code, rows in ((3, 2, [(own, "")]),
+                                (2, 0, [(own, ""), (rule, FOLDER)])):
+        path.write_text("\n\n".join(map(json.dumps, records + mark * repeats)),
+                        encoding="utf-8")
+        with mock.patch.object(sync, "STRICT_MAX_ROWS", limit), \
+                contextlib.redirect_stderr(io.StringIO()) as said, \
+                contextlib.closing(schema.connect_path(box.db)) as conn:
+            done = sync.cmd_ingest_jsonl_strict(conn, in_path=str(path),
+                                                source_ref=None)
+        assert done == code, (repeats, done, said.getvalue())
+        assert ("exceeds strict staging limit of %d rows" % limit
+                in said.getvalue()) == bool(code), said.getvalue()
+        assert sorted(_live(box)) == sorted(rows), _live(box)
+
+
 def _quarantined(box):
     return [json.loads(line) for path in (box.data / "quarantine").glob("*.jsonl")
             for line in path.read_text(encoding="utf-8").splitlines()]
