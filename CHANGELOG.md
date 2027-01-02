@@ -79,11 +79,12 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   safe** (issue #772).
   - A note version that a secret rescan withdrew stays withdrawn, also after
     newer text was published. A local `knowledge capture` or `knowledge retry`
-    reports `retired` and no longer links it again.
+    reports `retired` and no longer links it again. This holds in the store and
+    the namespace of the withdrawn row, until that row is purged.
   - Local captures at the same time no longer replace each other's delivery
     record or a pointer that was just restored. Two captures of the same text
-    both succeed.
-  - A note file that only gained a byte order mark does not count as new text.
+    both succeed. The reply names the steps when another capture is in the way.
+  - A note file that only gained or lost a byte order mark does not count as new text.
     An edited file above 4 MiB is reported as a conflict.
   - The companion guide tells you how to free a key when the text of a stopped
     publication is lost.

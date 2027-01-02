@@ -258,6 +258,12 @@ def _ref_for(target_id: str, logical_key: str) -> str:
 # instead of reusing it.
 _STAKE_SPENT_STATES = ("applied", "created", "noop", "advanced")
 
+# Intent states of a capture that has not ended: it can still be repeated.
+_STAKE_OPEN_STATES = ("staked", "pending", "queued")
+
+_REPEAT_OTHER = "if the other capture of this note is unfinished, repeat it"
+_REPEAT_THIS = "repeat this capture"
+
 # The monotone forward chain of ONE attempt's publication states
 # (quarantined is deliberately absent — an operator quarantine is never a
 # reconciliation away).
@@ -731,6 +737,26 @@ def capture(*, target_id: str, logical_key: str, text: str,
         return (newest.state if newest is not None
                 and newest.digest == document.digest else None)
 
+    def _advance_entry(state: str, *, landed: bool = False) -> None:
+        """Mark the journal entry of this text.  When this text was published
+        before, its entry has ended, and a capture of other text can record a
+        newer one at any time.  That entry is not changed, and this capture
+        goes on.  ``landed``: the pointer is live, so its state is reported
+        whatever became of the older entry."""
+        try:
+            _journal_mark(tracked_journal, target_id=target_id,
+                          logical_key=logical_key, state=state,
+                          namespace=namespace, digest=document.digest)
+        except WorkflowError:
+            history = [
+                e for e in journal.entries()
+                if (e.target_id, e.logical_key, e.namespace)
+                == (target_id, logical_key, namespace)]
+            own = [e.state for e in history if e.digest == document.digest]
+            if (not history or history[-1].digest == document.digest
+                    or not (landed or own[-1:] == ["applied"])):
+                raise
+
     def _retired_reply(envelope: dict[str, Any],
                        row_id: str) -> dict[str, Any]:
         """Only the owner reverses a retirement (knowledge reconcile).  A
@@ -756,8 +782,8 @@ def capture(*, target_id: str, logical_key: str, text: str,
                 and withdrawn is None
                 and (latest.state, latest.digest) == (
                     "quarantined", document.digest)
-                else "repeat this capture")
-        return {
+                else _REPEAT_THIS)
+        reply = {
             **_capture_envelope(number, existed=existed,
                                 published=_is_published()),
             **_edit_conflict(
@@ -765,8 +791,16 @@ def capture(*, target_id: str, logical_key: str, text: str,
                 version=number, then=then,
                 blocked=(latest is not None
                          and latest.state not in TERMINAL_STATES)),
-            "journal_state": latest.state if latest is not None else None,
+            "journal_state": _own_state(),
         }
+        if (latest is not None and latest.digest != document.digest
+                and latest.state not in TERMINAL_STATES):
+            # The edited file stops the other capture too, and that one must
+            # end before the journal takes this text.
+            reply["next_actions"] = [
+                "move the edited file to another name; it keeps the edit",
+                _REPEAT_OTHER, _REPEAT_THIS]
+        return reply
 
     # 1b. What this publication replaces.  Compared before anything is
     #     written, so a conflict here leaves no journal entry and no stake.
@@ -845,6 +879,7 @@ def capture(*, target_id: str, logical_key: str, text: str,
     prior_intent = (delivery.get_intent(ref, namespace=namespace)
                     if delivery is not None else None)
     held = prior_intent  # the delivery record this command saw or wrote last
+    others_record = False  # another capture finished this publication
     # A staked sidecar stake is PRESERVED verbatim across retries even
     # when the journal already reached applied for this digest: the
     # attempt's own verdict is only provable against the AUTHORITATIVE
@@ -962,12 +997,14 @@ def capture(*, target_id: str, logical_key: str, text: str,
             })
         if held is None and mode == "local":
             rival = delivery.get_intent(ref, namespace=namespace) or {}
-            if ((rival.get("digest"), rival.get("version"))
-                    == (document.digest, version)
-                    and rival.get("state") in (
-                        "staked", *_STAKE_SPENT_STATES)):
-                # Another capture of this text: one of the two links it, and
-                # the other one finds that row.
+            others_record = rival.get("state") in _STAKE_SPENT_STATES
+            if ((rival.get("digest"), rival.get("version"),
+                 rival.get("expected_row_id"))
+                    == (document.digest, version, expected_row_id)
+                    and (others_record or rival.get("state") == "staked")):
+                # Another capture of this text, and it replaces the same row:
+                # one of the two links it, and the other one finds that row.
+                # A stake on another row is not ours to use or to end.
                 held = rival
         if held is None:
             raise WorkflowError(
@@ -1001,9 +1038,7 @@ def capture(*, target_id: str, logical_key: str, text: str,
         # transition) and a retry with the same screened content resumes
         # from here with a clean, content-free error.
         raise WorkflowError(str(exc)) from exc
-    _journal_mark(tracked_journal, target_id=target_id,
-                  logical_key=logical_key, state="doc_verified",
-                  namespace=namespace, digest=document.digest)
+    _advance_entry("doc_verified")
 
     envelope = _capture_envelope(
         version, existed=bool(create_result.existed_match), published=True)
@@ -1011,9 +1046,11 @@ def capture(*, target_id: str, logical_key: str, text: str,
     def _record_delivery(state: str, **changes: Any) -> dict[str, Any]:
         """Replace the delivery record unless another capture owns it now: the
         stake of that one must survive, or its resume loses the CAS.  Returns
-        the reply fields that report a record left alone."""
+        what ``_report_rival`` needs; empty when there is nothing to report:
+        the record was written, or a capture of the same text, which shares
+        the journal entry, also has the outcome."""
         nonlocal held
-        written = delivery.set_intent(
+        written = None if others_record else delivery.set_intent(
             ref=ref, namespace=namespace, present=held, fields={
                 "target": target_id, "key": logical_key,
                 "namespace": namespace,
@@ -1025,37 +1062,49 @@ def capture(*, target_id: str, logical_key: str, text: str,
         if written is not None:
             held = written
             return {}
-        if mode == "local":
-            rival = delivery.get_intent(ref, namespace=namespace) or {}
-            if rival.get("digest") == document.digest:
-                return {}  # another capture of this text recorded it
-        actions = ["if the other capture of this note is unfinished, repeat "
-                   "it"]
-        if state not in (*_STAKE_SPENT_STATES, "queued"):
-            actions.append("then capture this text again if it must still "
-                           "replace the note")
-        return {"warning": "the delivery record of this note belongs to "
-                           "another capture and was not changed",
-                "next_actions": actions}
+        rival = delivery.get_intent(ref, namespace=namespace) or {}
+        unfinished = rival.get("state") in _STAKE_OPEN_STATES
+        failed = state not in (*_STAKE_SPENT_STATES, "queued")
+        if mode == "local" and rival.get("digest") == document.digest:
+            return {"first": [], "then": [_REPEAT_THIS]} \
+                if failed and unfinished else {}
+        return {"first": [_REPEAT_OTHER] if unfinished else [],
+                "then": ["capture this text again if it must still replace "
+                         "the note"] if failed else []}
 
-    def _mark_landed() -> None:
-        """Record the live pointer.  When this text was published before, its
-        entry has ended, and a capture of other text may have recorded a
-        newer one meanwhile.  That entry is not changed."""
-        newest = journal.entry_for(target_id, logical_key, namespace)
-        if newest is None or newest.digest == document.digest:
-            _journal_mark(tracked_journal, target_id=target_id,
-                          logical_key=logical_key, state="applied",
-                          namespace=namespace, digest=document.digest)
+    def _report_rival(reply: dict[str, Any],
+                      recorded: dict[str, list[str]]) -> dict[str, Any]:
+        """Add to ``reply`` that another capture owns the delivery record.
+        Its steps stay a sequence: first end the other capture, then the steps
+        that the reply already has, or else the general one."""
+        if recorded:
+            steps = reply.get("next_actions") or recorded["then"]
+            reply["warning"] = ("the delivery record of this note belongs to "
+                                "another capture and was not changed")
+            reply["next_actions"] = [
+                *(step for step in recorded["first"] if step not in steps),
+                *steps]
+        return reply
+
+    def _end_attempt(state: str, **changes: Any) -> dict[str, Any]:
+        """Record that this attempt failed for good, and end its journal
+        entry.  Captures of the same text share that entry: when another one
+        owns the delivery record now, the entry is left to it."""
+        recorded = _record_delivery(state, **changes)
+        owner = delivery.get_intent(ref, namespace=namespace) or {}
+        if owner == held or owner.get("digest") != document.digest:
+            _journal_quarantine(
+                tracked_journal, target_id=target_id,
+                logical_key=logical_key, namespace=namespace,
+                digest=document.digest)
+        return recorded
 
     # 5. The pointer.
     if mode == "local":
         envelope["previous_note"] = previous_note
         if withdrawn is not None:
             return _retired_reply(envelope, withdrawn.row_id)
-        _journal_mark(tracked_journal, target_id=target_id,
-                      logical_key=logical_key, state="pointer_queued",
-                      namespace=namespace, digest=document.digest)
+        _advance_entry("pointer_queued")
         try:
             result = _link_checked(
                 conn,
@@ -1080,14 +1129,10 @@ def capture(*, target_id: str, logical_key: str, text: str,
                     exc, version, existed=bool(create_result.existed_match))
             # Edited after the first compare.  Like a stale stake: terminal
             # for this attempt, and `knowledge retry` can still land it.
-            recorded = _record_delivery("cas_stale")
-            _journal_quarantine(
-                tracked_journal, target_id=target_id,
-                logical_key=logical_key, namespace=namespace,
-                digest=document.digest)
-            return {**_capture_conflict(
+            recorded = _end_attempt("cas_stale")
+            return _report_rival(_capture_conflict(
                 exc, version, existed=bool(create_result.existed_match)),
-                **recorded}
+                recorded)
         except store_knowledge.KnowledgePointerCasError as exc:
             # Crash-window reconciliation: a stale CAS against a pointer
             # that EXACTLY matches what THIS attempt sent means our link
@@ -1104,8 +1149,8 @@ def capture(*, target_id: str, logical_key: str, text: str,
             if _landed_match(landed, version=version,
                              digest=document.digest,
                              locator=document.locator):
-                _mark_landed()
-                envelope.update(_record_delivery(
+                _advance_entry("applied", landed=True)
+                _report_rival(envelope, _record_delivery(
                     "applied", version=landed.version, row_id=landed.row_id))
                 envelope.update({
                     "ok": True,
@@ -1128,11 +1173,13 @@ def capture(*, target_id: str, logical_key: str, text: str,
                     logical_key=logical_key, namespace=namespace,
                     digest=document.digest)
                 reply = _retired_reply(envelope, retired.row_id)
-                if recorded:
-                    reply["warning"] = recorded["warning"]
-                    reply["next_actions"].insert(
-                        0, recorded["next_actions"][0])
-                return reply
+                if recorded.get("first"):
+                    # When the other text has landed, this withdrawal is not
+                    # the newest one, and reconcile cannot restore it.
+                    reply["next_actions"] = [
+                        "if the withdrawn text is still needed after that: "
+                        "capture a changed text under this key"]
+                return _report_rival(reply, recorded)
             moved = isinstance(
                 exc, store_knowledge.KnowledgePointerWithdrawnError)
             last = store_knowledge.last_withdrawn_pointer(
@@ -1142,49 +1189,39 @@ def capture(*, target_id: str, logical_key: str, text: str,
                 # would take.  The retry checks the withdrawal once more.
                 expected_row_id, version = None, last.version + 1
                 envelope.update(version=version)
+            # Terminal, never ACTIVE-forever: the stale CAS is final for
+            # THIS attempt (guard: an entry another writer already drove
+            # to applied, or a newer attempt's entry, is untouched).
+            recorded = _end_attempt("cas_stale")
             envelope.update({
                 "ok": False,
                 "completed": False,
                 "pointer": {"status": "cas_stale", "detail": str(exc)},
                 "journal_state": _own_state(),
             })
-            recorded = _record_delivery("cas_stale")
-            # Terminal, never ACTIVE-forever: the stale CAS is final for
-            # THIS attempt (guard: an entry another writer already drove
-            # to applied, or a newer attempt's entry, is untouched).
-            ended = _journal_quarantine(
-                tracked_journal, target_id=target_id,
-                logical_key=logical_key, namespace=namespace,
-                digest=document.digest)
-            if tracked_journal is not None:
-                envelope["journal_state"] = ended
             if moved:
                 # Retry needs a quarantined entry; an earlier publication of
                 # this text has another one.
                 envelope["next_actions"] = [
-                    "run knowledge retry" if ended == "quarantined"
-                    else "repeat this capture"]
-            elif withdrawn_row_id is not None and landed is not None:
+                    "run knowledge retry"
+                    if envelope["journal_state"] == "quarantined"
+                    else _REPEAT_THIS]
+            elif (expected_row_id is None and landed is not None
+                    and landed.full_sha256 != document.digest
+                    and envelope["journal_state"] in (None, *TERMINAL_STATES)):
                 # Published or restored meanwhile: a retry cannot win.
                 envelope["next_actions"] = [
                     "capture the text of the live version under this key, "
                     "then repeat this capture"]
-            envelope.update(recorded)
-            return envelope
+            return _report_rival(envelope, recorded)
         except store_knowledge.KnowledgePointerConflict as exc:
+            _report_rival(envelope, _end_attempt("conflict"))
             envelope.update({
                 "ok": False,
                 "completed": False,
                 "pointer": {"status": "conflict", "detail": str(exc)},
                 "journal_state": _own_state(),
             })
-            envelope.update(_record_delivery("conflict"))
-            ended = _journal_quarantine(
-                tracked_journal, target_id=target_id,
-                logical_key=logical_key, namespace=namespace,
-                digest=document.digest)
-            if tracked_journal is not None:
-                envelope["journal_state"] = ended
             return envelope
         except ValueError as exc:
             # F-001 defense-in-depth: CapturePolicyRefusal (or any other
@@ -1199,8 +1236,8 @@ def capture(*, target_id: str, logical_key: str, text: str,
             raise WorkflowError(
                 "knowledge capture refused after partial state: %s "
                 "(the attempt has been quarantined)" % str(exc)) from exc
-        _mark_landed()
-        envelope.update(_record_delivery(
+        _advance_entry("applied", landed=True)
+        _report_rival(envelope, _record_delivery(
             result["status"], version=result["version"],
             row_id=result["row_id"], staked=False))
         envelope.update({
@@ -1225,10 +1262,9 @@ def capture(*, target_id: str, logical_key: str, text: str,
         http = build_hub_transport(env)
     if cap_status is None:
         cap_status, cap_detail = hub_capability_status(http)
-    entry = journal.entry_for(target_id, logical_key, namespace)
 
     if cap_status != "supported":
-        envelope.update(_record_delivery("pending"))
+        _report_rival(envelope, _record_delivery("pending"))
         envelope.update({
             # The version IS published (doc_published) but the workflow is
             # NOT complete: ok/completed stay false until the pointer
@@ -1242,7 +1278,7 @@ def capture(*, target_id: str, logical_key: str, text: str,
                 "capability": CAPABILITY,
                 "enqueued": False,
             },
-            "journal_state": entry.state if entry is not None else None,
+            "journal_state": _own_state(),
             "journal_tracked": tracked_journal is not None,
         })
         return envelope
@@ -1320,13 +1356,13 @@ def capture(*, target_id: str, logical_key: str, text: str,
             recorded = delivery.get_intent(ref, namespace=namespace) or {}
             if recorded.get("op_id") == queued["op_id"]:
                 landed_row = recorded.get("row_id")
-        envelope.update(_record_delivery(
+        _report_rival(envelope, _record_delivery(
             "applied", op_id=queued["op_id"], row_id=landed_row,
             version=(int(_field(reconciled_row, "version") or 0)
                      if reconciled_row is not None
                      else receipt.get("version", version))))
     else:
-        envelope.update(_record_delivery(
+        _report_rival(envelope, _record_delivery(
             "cas_stale" if receipt_error == "pointer_cas_stale"
             else pointer_status, op_id=queued["op_id"]))
         if pointer_status == "rejected":
