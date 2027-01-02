@@ -209,7 +209,8 @@ def render_page(rows: Iterable[Mapping[str, Any]], options: BudgetOptions, *,
                 operation: str, scope: Any, identity: Any, now: float,
                 ranking_time: float | None = None,
                 measure: Callable[[Mapping[str, Any]], int | bytes] | None = None,
-                diagnostics: Mapping[str, Any] | None = None
+                diagnostics: Mapping[str, Any] | Callable[
+                    [list[dict[str, Any]], int], Mapping[str, Any]] | None = None
                 ) -> dict[str, Any]:
     """Return a preview from an in-memory candidate window."""
     candidates = tuple(dict(row) for row in rows)
@@ -226,7 +227,8 @@ def render_page_stream(
     now: float, ranking_time: float | None = None,
     measure: Callable[[Mapping[str, Any]], int | bytes] | None = None,
     seek_factory: Callable[[Mapping[str, Any] | None], Iterable[Mapping[str, Any]]] | None = None,
-    diagnostics: Mapping[str, Any] | None = None,
+    diagnostics: Mapping[str, Any] | Callable[
+        [list[dict[str, Any]], int], Mapping[str, Any]] | None = None,
     sliding: bool = False,
 ) -> dict[str, Any]:
     """Hash and page an authorized window under one consistent read snapshot.
@@ -237,6 +239,8 @@ def render_page_stream(
     seek_factory resumes strictly after the supplied boundary row via an index.
     ``sliding`` renews the cursor lifetime on each page, for streams whose
     ordering does not depend on the ranking clock.
+    ``diagnostics`` can be a function of the rows of a page and of the place
+    where the page ends. Each page is then measured with its own diagnostics.
     """
     if not isinstance(options, BudgetOptions):
         raise TypeError("options must be BudgetOptions")
@@ -333,15 +337,19 @@ def render_page_stream(
             "omitted_count": total - end,
             "next_cursor": next_cursor,
         }
-        if diagnostics is not None:
-            result["diagnostics"] = diagnostics
+        if report is not None:
+            result["diagnostics"] = report
         return result
 
+    def describe(rows: list[dict[str, Any]], end: int) -> tuple[Any, int]:
+        value = diagnostics(rows, end) if callable(diagnostics) else diagnostics
+        return value, 0 if value is None else len(json.dumps(value, ensure_ascii=False))
+
     primary_count = 0
+    fitting = 0
     proposed_accepted_size = 0
-    rendered_characters = (
-        len(json.dumps(diagnostics, ensure_ascii=False)) if diagnostics is not None else 0
-    )
+    report, report_characters = describe([], start)
+    row_characters = fitting_characters = 0
     minimum = None
     minimum_tokens = None
     page_rows = seek_factory(boundary_row) if seek_factory is not None else rows_factory()
@@ -362,8 +370,10 @@ def render_page_stream(
         projected = _project(row, options.ids_only)
         text = _row_text(projected)
         proposed_end = start + len(selected) + 1
-        proposed_characters = rendered_characters + len(text) + bool(selected)
-        token_count = proposed_characters // 4
+        if callable(diagnostics):
+            report, report_characters = describe([*selected, projected], proposed_end)
+        row_characters += len(text) + bool(selected)
+        token_count = (report_characters + row_characters) // 4
         if additive_wire:
             base_size = size(envelope([], proposed_end, mid))
             row_size = size(envelope([projected], proposed_end, mid))
@@ -377,24 +387,31 @@ def render_page_stream(
                              + len(selected) * (separator_delta or 0))
         else:
             proposed_size = size(envelope([*selected, projected], proposed_end, mid))
-        if minimum is None:
+        if not selected:
             if proposed_size > options.max_response_bytes:
                 minimum = proposed_size
             if token_count > options.max_render_tokens:
                 minimum_tokens = token_count
-        if token_count > options.max_render_tokens:
-            break
-        if proposed_size > options.max_response_bytes:
+        fits = (token_count <= options.max_render_tokens
+                and proposed_size <= options.max_response_bytes)
+        # A page with more rows can have shorter diagnostics of its own.
+        if not fits and not callable(diagnostics):
             break
         selected.append(projected)
         selected_ids.append(mid)
-        proposed_accepted_size = proposed_size
+        if fits:
+            fitting = len(selected)
+            fitting_characters = row_characters
+            proposed_accepted_size = proposed_size
         if additive_wire:
             selected_delta_sum += row_delta
-        rendered_characters = proposed_characters
         primary_count += int(is_primary)
 
+    del selected[fitting:], selected_ids[fitting:]
     end = start + len(selected)
+    if callable(diagnostics):
+        report, report_characters = describe(selected, end)
+    rendered_characters = report_characters + fitting_characters
     result = envelope(selected, end, selected_ids[-1] if selected_ids else None)
     if end == start and start < total:
         raise BudgetError("minimum_budget", action="increase_budget_or_use_ids_only",

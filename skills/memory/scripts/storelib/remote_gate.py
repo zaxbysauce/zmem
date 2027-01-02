@@ -88,7 +88,9 @@ _READ_DEFAULTS: dict[str, dict[str, Any]] = {
         "as_of": None, "include_global": False, "global_limit": 3,
         "unscoped_global_limit": None,
         "min_confidence": None, "link_hops": 1, "link_budget": 2,
-        "explain": False, "diagnostics": False, "target": None, "no_unfold": False,
+        # "expand" turns "diagnostics" on, so the refusal must name it first.
+        "explain": False, "expand": False, "diagnostics": False, "target": None,
+        "no_unfold": False,
         "exclude": None, "moment": None, "lane": None, "session_id": None,
         "ops_token": [], "principal": None, "harness": None,
         "authorized_namespace": [], "include_cross_project": False,
