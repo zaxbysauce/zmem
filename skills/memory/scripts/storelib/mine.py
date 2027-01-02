@@ -2579,9 +2579,9 @@ def cmd_promote_store(conn: sqlite3.Connection, *, from_path: str,
     # imported by cli alongside both).
     from storelib import generation as _store_generation
     from storelib.path_pattern import has_column, usable_pattern
-    from storelib.schema import _commit, _normalize_content
+    from storelib.schema import _commit, _normalize_content, now_iso
     from storelib.sync import _ingest_row, _validate_sync_row, _is_purged
-    from storelib.write import _DURABLE_KEEPER_FILTER
+    from storelib.write import _DURABLE_KEEPER_FILTER, _expired_state_row
 
     # Pair new state rows with their expiry so subsequent rows in this
     # promotion see their real lifetime. The final pass still handles existing
@@ -2592,6 +2592,8 @@ def cmd_promote_store(conn: sqlite3.Connection, *, from_path: str,
             record = dict(zip(expiry_cols, expiry_row))
             paired_expiries[record["memory_id"]] = record
     inserted_expiries: set[str] = set()
+    # Source rows whose deadline renews an equal, expired destination row.
+    renewed_expiries: set[str] = set()
     planned_existing_expiries: set[str] = set()
     has_expiry_table = bool(conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_expiry'"
@@ -2650,6 +2652,7 @@ def cmd_promote_store(conn: sqlite3.Connection, *, from_path: str,
     # modeled — the projection can under-predict folds for those rows.
     dry_live_model: dict[str, dict] = {}
     dry_tombstoned: set[str] = set()
+    dry_renewed: set[str] = set()
     if dry_run:
         pattern_column = "path_pattern" if has_column(conn) else "''"
         try:
@@ -2788,6 +2791,10 @@ def cmd_promote_store(conn: sqlite3.Connection, *, from_path: str,
             if _fold is not None:
                 tallies["would_dedup"] = \
                     tallies.get("would_dedup", 0) + 1
+                if (pair is not None and has_expiry_table and _fold not in dry_renewed
+                        and _expired_state_row(conn, _fold, now_iso())):
+                    dry_renewed.add(_fold)
+                    renewed_expiries.add(_rid)
                 continue
             tallies["would_promote"] = \
                 tallies.get("would_promote", 0) + 1
@@ -2813,6 +2820,8 @@ def cmd_promote_store(conn: sqlite3.Connection, *, from_path: str,
             continue
         if outcome == "added" and pair_outcome.get("identical") is False:
             inserted_expiries.add(validated["id"])
+        if pair_outcome.get("renewed"):
+            renewed_expiries.add(validated["id"])
         tallies[outcome] = tallies.get(outcome, 0) + 1
 
     # PRR-015: memory rows alone are an incomplete merge — v11+ associative
@@ -2918,7 +2927,8 @@ def cmd_promote_store(conn: sqlite3.Connection, *, from_path: str,
     # is copied ONLY onto a destination id that is a LIVE state row after the
     # memory pass: tombstoned parents (an update already moved the side
     # record to its replacement) and dedup-remapped parents (their rows were
-    # never inserted under the source id) are skipped, never revived.
+    # never inserted under the source id) are skipped, never revived. The
+    # deadline of a remapped parent can have renewed the keeper already.
     # Conflict policy: INSERT OR IGNORE — an existing destination record wins
     # (a repaired destination keeps its repair on re-promote).
     if expiry_rows:
@@ -2940,6 +2950,9 @@ def cmd_promote_store(conn: sqlite3.Connection, *, from_path: str,
                 if src_mid in excluded_ids:
                     tallies["memory_expiry_excluded_skipped"] = tallies.get(
                         "memory_expiry_excluded_skipped", 0) + 1
+                    continue
+                if src_mid in renewed_expiries:
+                    tallies["memory_expiry"] = tallies.get("memory_expiry", 0) + 1
                     continue
                 if dry_run:
                     # Projected liveness: the parent either already sits live

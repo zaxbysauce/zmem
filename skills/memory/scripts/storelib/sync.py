@@ -28,7 +28,9 @@ from storelib.mine import _sanitize_error_text, _sanitize_pack_content
 from storelib.schema import ALLOWED_SIGNALS, ALLOWED_TYPES, ALLOWED_TAINTS, GLOBAL_NAMESPACE, MAX_CONTENT_CHARS, PURGED_EVIDENCE, SIGNAL_CONFIDENCE, STATE_EXPIRY_CLASSES, STORE_PATH, _clear_content_norm_dirty, _commit, _normalize_content, _parse_iso_to_epoch, now_iso, read_purged
 from storelib.path_pattern import normalize_pattern
 from storelib.state_expiry import validate_inject_until
-from storelib.write import _DURABLE_KEEPER_FILTER, _SQLiteAddTransaction
+from storelib.write import (
+    _DURABLE_KEEPER_FILTER, _SQLiteAddTransaction, _renew_expired_keeper,
+)
 from storelib.prepared_embedding import StalePreparedEmbedding, VectorPreparationUnavailable, prepare_embedding
 from storelib.write import CapturePolicyRefusal, QUARANTINE_REASONS, REASON_UNREDACTABLE_SECRET, _GLOBAL_NEAR_MISS_STEMS, _normalize_capture_mode, apply_capture_policy, quarantine_import_row, _default_taint_for_signal, _detect_duplicate, _global_near_miss_key, _has_prompt_injection_risk, _merge_on_dedup, _merge_tag_strings, fit_tags, keep_safety_tags, report_left_out_tags, _warn_degraded_embeddings_once, supersede_memory, redact_text, warn_reserved_source_ref, KNOWLEDGE_SOURCE_REF_PREFIX, _has_knowledge_prefix
 # PR1 (knowledge companion): the ingest-side demotion of imported pointer
@@ -2140,9 +2142,10 @@ def _ingest_row(conn: sqlite3.Connection, obj: dict, *, allow_tombstones: bool,
                     "caller-owned transaction; retry with a prepared embedding"
                 )
             # The side table is absent on pre-v15 stores, where there can be no expiry.
-            durable_keeper_only = pair_expiry is None and conn.execute(
+            has_expiry_table = conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_expiry'",
             ).fetchone() is not None
+            durable_keeper_only = pair_expiry is None and has_expiry_table
             keeper_policy = _SQLiteAddTransaction(
                 conn, namespace, durable_keeper_only=durable_keeper_only,
             )
@@ -2150,6 +2153,7 @@ def _ingest_row(conn: sqlite3.Connection, obj: dict, *, allow_tombstones: bool,
                 conn, content, namespace, dedup_cache=dedup_cache,
                 tags=tags, type_=type_, prepared=prepared,
                 durable_keeper_only=durable_keeper_only,
+                live_at=tx_now if pair_expiry is not None and has_expiry_table else None,
             )
             if _legacy_det and existing is not None:
                 # Legacy 4-arg detector (patched stub): apply the issue #376
@@ -2285,6 +2289,15 @@ def _ingest_row(conn: sqlite3.Connection, obj: dict, *, allow_tombstones: bool,
             # v10 (issue #60): dedup merge unioned tags onto the local keeper
             # — re-derive its entity links (same rule as add/update).
             relink_memory(conn, existing["id"])
+            # The incoming deadline ends here: its own row never lands. An
+            # expired keeper takes it over, as in an equal local add (#720).
+            renewed = (pair_expiry is not None and has_expiry_table
+                       and _renew_expired_keeper(
+                           conn, existing["id"], tx_now=tx_now,
+                           expiry_class=pair_expiry["expiry_class"],
+                           inject_until=pair_expiry["inject_until"]))
+            if pair_outcome is not None:
+                pair_outcome["renewed"] = renewed
             if ingest_rerank_retargeted:
                 # Fires only here — AFTER the polarity guard above accepted
                 # the FINAL keeper (write.py Stage-B lesson: a notice that
@@ -2304,6 +2317,10 @@ def _ingest_row(conn: sqlite3.Connection, obj: dict, *, allow_tombstones: bool,
                     f"normalized-equal live row {existing['id']} instead",
                     file=sys.stderr,
                 )
+            if renewed:
+                print(f"[zmem] ingest-jsonl: expired memory {existing['id']} renewed by "
+                      f"the equal row {mid}; it is active until "
+                      f"{pair_expiry['inject_until']}", file=sys.stderr)
             # The fold above rewrote the keeper's confidence, signal, tags and
             # taint (#568 digest fields): its installations are reconciled.
             _record_source_change(source_changes, existing["id"])
@@ -2422,7 +2439,7 @@ def _ingest_row(conn: sqlite3.Connection, obj: dict, *, allow_tombstones: bool,
 
 def _detect_duplicate_subject(
     conn, content: str, namespace: str, *, dedup_cache=None,
-    tags=None, type_=None, prepared=None, durable_keeper_only=False,
+    tags=None, type_=None, prepared=None, durable_keeper_only=False, live_at=None,
 ):
     """Issue #376: call the currently-installed ``_detect_duplicate`` with
     identity inputs when its signature accepts them.
@@ -2440,7 +2457,7 @@ def _detect_duplicate_subject(
     existing, sim, emb, legacy = call_detect_duplicate(
         _detect_duplicate, conn, content, namespace, dedup_cache=dedup_cache,
         tags=tags, type_=type_, emit=True, prepared=prepared,
-        durable_keeper_only=durable_keeper_only,
+        durable_keeper_only=durable_keeper_only, live_at=live_at,
     )
     return existing, sim, emb, legacy
 
@@ -3842,18 +3859,19 @@ def cmd_ingest_jsonl(conn: sqlite3.Connection, *, in_path: str,
 
             if obj["id"] in known_expiry and outcome in ("added", "skipped"):
                 rows_with_expiry[obj["id"]] = obj
-            if _pair is not None and outcome == "added" \
-                    and not obj.get("superseded_at") \
-                    and _pair_out.get("identical") is not None:
-                # The pair applied (or was an identical no-op) inside the
-                # row's transaction. Mark the line consumed so pass B's
-                # guard (which runs AFTER this for memory-first order)
+            if _pair is not None and (
+                    (outcome == "added" and not obj.get("superseded_at")
+                     and _pair_out.get("identical") is not None)
+                    or _pair_out.get("renewed")):
+                # The pair applied (or was an identical no-op, or renewed the
+                # expired keeper of a fold) inside the row's transaction.
+                # Mark the line consumed so pass B's guard (which runs AFTER this for memory-first order)
                 # cannot re-append it. identical is None only on the
                 # degraded/conflict paths, where the record stays in the
                 # index for the EOF gates.
                 consumed_expiry_lines.add(_pair_lineno)
                 known_expiry[obj["id"]].pop(0)
-                if _pair_out["identical"]:
+                if _pair_out.get("identical"):
                     expiry_skipped += 1
                 else:
                     expiry_applied += 1
@@ -4187,7 +4205,8 @@ def cmd_ingest_jsonl(conn: sqlite3.Connection, *, in_path: str,
                     # #173 PR-review F29: the parent folded into an existing
                     # keeper (benign dedup), so its incoming id never landed
                     # and this side record cannot apply — counted skipped,
-                    # never malformed.
+                    # never malformed. A record that renewed an expired keeper
+                    # was consumed with its row and is not here.
                     expiry_skipped += 1
                     continue
                 try:

@@ -328,6 +328,15 @@ To return to v20 (`restore` of an older client refuses a v21 destination, also w
    `store.sqlite-wal` and `store.sqlite-shm` if they exist. Keep these files:
    only they have what was written after the upgrade.
 3. Run `store.py restore --from <v20 backup>` with the older version.
+4. Purge again every memory that was purged after this backup was made. The
+   backup still has its text, because `purge --scrub-backups` searches only the
+   backup folder. The restored store does not know these purges either. The ids
+   are in the table `purged_id` of the store from step 2, with the time in
+   `purged_at`; leave out the entries that say `evidence`. Run
+   `store.py purge --id <id>` with the older version, one command for each id.
+   The refusal `unknown id(s)` means that the backup does not have that row.
+5. Only then start the clients and the hub. The backup file still has the purged
+   text: delete it when you do not need it any more.
 
 NUMBERING: #179's `entity_card` bump owns 17 as a STAMP-ONLY step; this
 PR's occurrence DDL renumbered 17 -> 18 at rebase because one integer can
