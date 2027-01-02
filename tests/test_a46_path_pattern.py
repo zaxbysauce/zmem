@@ -43,6 +43,7 @@ sys.path[:0] = [str(REPO_ROOT / "tests"), str(REPO_ROOT / "tests" / "support"),
                 str(SCRIPTS_DIR)]
 import _store_guard  # noqa: F401,E402  (issue #244 isolation guard)
 import fake_mcp_hub  # noqa: E402
+from _future_expiry import future_timestamp  # noqa: E402
 
 # The launcher takes the namespace from the origin of the project folder.
 NS = "project:github.com/example/pattern738"
@@ -787,6 +788,108 @@ def test_import():
     assert _import(box, rows + [dict(mark[0], path_pattern="db/**")]).returncode == 0
     done = _import(box, records)
     assert box.pattern(rule) == "db/**" and "kept its own" in done.stderr, done.stderr
+
+
+STATE = ("--type", "state", "--expiry-class", "endpoint", "--inject-until")
+
+
+def _add_again(box, content, pattern, *extra):
+    """A usual add, which can fold; Box.add stores a row in any case."""
+    flags = () if pattern is None else ("--path-pattern", pattern)
+    return json.loads(box.ok(
+        "add", "--namespace", NS, "--type", "fact", "--signal", "user",
+        "--capture-mode", "manual", "--json", "--content", content, *flags, *extra))
+
+
+def test_add_finds_the_same_pattern():
+    """#772 item 101: the row with the same pattern is the better keeper."""
+    for env in ({}, {"ZMEM_MCP_SCOPED_ADD": "1"}):
+        for here in ([None, FOLDER], [FOLDER, None]):
+            box = Box(**env)
+            rows = {pattern: box.add(RULE, pattern, "--type", "fact") for pattern in here}
+            for pattern, tag in ((FOLDER, "one"), (None, "two")):
+                fold = _add_again(box, RULE, pattern, "--tags", tag)
+                assert (fold["id"], fold["result"]) == (rows[pattern], "deduped"), (
+                    env, here, pattern, fold)
+                assert "path_pattern_not_applied" not in json.dumps(fold), fold
+                assert box.sql("SELECT id FROM memory WHERE tags LIKE ?",
+                               "%" + tag + "%") == [(rows[pattern],)], (env, here, pattern)
+            # No row has this pattern, so the exception for `add` stays.
+            fold = _add_again(box, RULE, "db/**")
+            assert fold["id"] in rows.values() and fold["result"] == "deduped", fold
+            assert "path_pattern_not_applied" in json.dumps(fold), fold
+            assert sorted(_live(box)) == sorted(
+                (mid, pattern or "") for pattern, mid in rows.items()), (env, here)
+        # The better row can be an expired state fact: the add renews it.
+        later = future_timestamp(days=20)
+        box = Box(**env)
+        box.add(RULE, None, *STATE, later)
+        expired = box.add(RULE, FOLDER, *STATE, later)
+        box.sql("UPDATE memory_expiry SET inject_until='2026-01-02T00:00:00Z' "
+                "WHERE memory_id=?", expired)
+        fold = _add_again(box, RULE, FOLDER, *STATE, later)
+        assert fold["id"] == expired and not fold["warnings"], (env, fold)
+        assert box.sql("SELECT inject_until FROM memory_expiry WHERE memory_id=?",
+                       expired) == [(later,)], env
+
+
+# Equal after normalization, but only the second text negates: the quotes of the
+# first one hide the word.
+QUOTED = 'The banner says "not ready" until the release shipped'
+NEGATED = 'The banner says "not\nready" until the release shipped'
+
+
+def _refused_rows():
+    """Stores where the row with the pattern must not take the new text:
+    (name, text, the rows as (text, pattern, flags))."""
+    expiring = (*STATE, future_timestamp(days=20))
+    return (("durable", RULE, ((RULE, None, ()), (RULE, FOLDER, expiring))),
+            ("polarity", QUOTED, ((QUOTED, None, ()), (NEGATED, FOLDER, ()))))
+
+
+def _fill(box, rows):
+    found = [box.add(text, pattern, "--type", "fact", *flags) for text, pattern, flags in rows]
+    norms = box.sql("SELECT DISTINCT content_norm FROM memory")
+    assert len(norms) == 1, ("the setup has no equal rows", norms)
+    return found
+
+
+def test_add_keeps_the_merge_rules():
+    for name, text, rows in _refused_rows():
+        box = Box()
+        plain, _refused = _fill(box, rows)
+        fold = _add_again(box, text, FOLDER)
+        assert (fold["id"], fold["result"]) == (plain, "deduped"), (name, fold)
+        assert "path_pattern_not_applied" in json.dumps(fold), (name, fold)
+
+
+def test_update_keeps_the_merge_rules():
+    for name, text, rows in _refused_rows():
+        box = Box()
+        here = _fill(box, rows)
+        moved = box.add(FIVE[0], FOLDER, "--type", "fact")
+        said = box.ok("update", "--id", moved, "--content", text)
+        left = dict(_live(box))
+        new, = set(left) - set(here)
+        assert len(left) == 3 and left[new] == FOLDER, (name, left)
+        assert "update fold skipped" in said, (name, said)
+
+
+def test_import_keeps_the_merge_rules():
+    for name, text, rows in _refused_rows():
+        source = Box()
+        rule = source.add(text, FOLDER, "--type", "fact")
+        records = _export(source)
+        # With and without the plain row: the search for a keeper and the
+        # search for the same pattern each have to refuse the other row.
+        for setup in (rows[::-1], rows, rows[1:]):
+            box = Box()
+            here = _fill(box, setup)
+            for counts in ("added=1", " skipped=1 malformed=0"):
+                done = _import(box, records)
+                assert done.returncode == 0 and counts in done.stdout, (name, done.stdout)
+                assert set(dict(_live(box))) == {*here, rule}, (name, _live(box))
+            assert box.pattern(rule) == FOLDER, name
 
 
 def test_strict_limit():

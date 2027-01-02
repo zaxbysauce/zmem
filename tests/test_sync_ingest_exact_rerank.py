@@ -355,6 +355,81 @@ class PreservingNoExactRowTest(_IngestCase):
                          "a folded ingest row must not land as its own row")
 
 
+class PatternNearMatchTest(_IngestCase):
+    """#772 item 103: an imported row with nearly equal text folds only into a
+    row with the same path pattern. Needs sqlite-vec, like the classes above."""
+
+    TEXT = ("Every file in this folder stays append only once the %s release "
+            "shipped to the customers")
+    FOLDER = "migrations/**"
+
+    def _import_beside(self, stored, incoming):
+        """Import a near match twice; return the rows, both ids, both summaries."""
+        for name in os.listdir(self.tmp):
+            if name.startswith("store.sqlite"):
+                os.unlink(os.path.join(self.tmp, name))
+        flags = ("--path-pattern", stored) if stored else ()
+        here = self._add(self.TEXT % "papa", *flags)
+        row = self._sync_row(self.TEXT % "romeo")
+        records = [row]
+        if incoming:
+            records.append({"kind": "memory_path_pattern", "memory_id": row["id"],
+                            "path_pattern": incoming})
+        runs = [self._ingest(*records) for _ in range(2)]
+        for run in runs:
+            self.assertEqual(run.returncode, 0, run.stderr)
+        return self._db_rows(), here, row["id"], [_summary_counts(run.stdout) for run in runs]
+
+    def test_equal_patterns_fold(self):
+        for pattern in ("", self.FOLDER):
+            rows, here, _, counts = self._import_beside(pattern, pattern)
+            self.assertEqual(list(rows), [here], pattern)
+            self.assertEqual(rows[here]["content"], self.TEXT % "papa")
+            self.assertEqual([c["deduped"] for c in counts], [1, 1], pattern)
+
+    def test_different_patterns_stay_apart(self):
+        for stored, incoming in ((self.FOLDER, ""), ("", self.FOLDER),
+                                 (self.FOLDER, "db/**")):
+            rows, here, new, counts = self._import_beside(stored, incoming)
+            self.assertEqual(set(rows), {here, new}, (stored, incoming))
+            # The extra row lands once: a repeated import knows its id.
+            self.assertEqual([(c["added"], c["deduped"], c["skipped"]) for c in counts],
+                             [(1, 0, 0), (0, 0, 1)], (stored, incoming))
+
+
+# Runs store.py with a plain search over the stored vectors in place of vec0.
+WITHOUT_VEC0 = r"""
+import struct, sys
+sys.path.insert(0, sys.argv.pop(1))
+import store
+from storelib import write
+
+def nearest(conn, embedding, *, namespaces, k, overfetch=None):
+    def vector(blob):
+        return struct.unpack("<%df" % (len(blob) // 4), blob)
+    seed = vector(embedding)
+    return sorted(
+        ((mid, 1 - sum(a * b for a, b in zip(seed, vector(blob))))
+         for mid, blob in conn.execute(
+             "SELECT id, embedding FROM memory WHERE namespace=? AND superseded_at IS NULL "
+             "AND embedding IS NOT NULL", (namespaces[0],)).fetchall()),
+        key=lambda pair: pair[1])[:k]
+
+write._vec_knn_in_namespace = nearest
+store.main()
+"""
+
+
+class PatternNearMatchWithoutVec0Test(PatternNearMatchTest):
+    """The same checks on a host without sqlite-vec."""
+
+    def _run(self, *args):
+        return subprocess.run(
+            [PYTHON, "-X", "utf8", "-c", WITHOUT_VEC0, str(STORE_PY.parent), *args],
+            env=_env(self.tmp), capture_output=True, text=True,
+            timeout=180, cwd=str(REPO_ROOT))
+
+
 class CriticRound1SupplementaryTest(_IngestCase):
     """Plan-critic round 1 additions (seven families). These legs are
     supplementary to the frozen drivers C1-C4: byte-different normalized-equal
