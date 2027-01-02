@@ -376,16 +376,20 @@ always retained for inspection via `knowledge status`.
 
 A publication that stopped keeps its key until the same text is captured again.
 `knowledge reconcile` then reports `interrupted`. If nobody has the text any
-more, free the key with these steps. In the remote profile, `reconcile` is not
-available: run `knowledge flush` first, and continue only when
-`knowledge status` shows no queued entry for the key.
+more, free the key with these steps. Name the namespace each time: without
+`--namespace`, a command uses `user:global`. In the remote profile,
+`reconcile` is not available: run `knowledge flush` first, and continue only
+when `status` in step 1 shows no queued entry for the key.
 
-1. Run `knowledge status --target <target> --key <key> --json`, or the
-   `reconcile` preview, and read the `locator` of the newest journal entry
-   (in `status`, the one with the highest `seq`).
-2. Run `knowledge read --target <target> --key <key> --locator <locator>`. If
-   it prints the note, capture that text again. The publication is then
-   complete, and you can stop here.
+1. Run one of these commands, and read the `locator` of the newest journal
+   entry. `status` lists the entries of all namespaces: take the one with your
+   `namespace` and the highest `seq`.
+   - `knowledge reconcile --target <target> --key <key> --namespace <namespace> --json`
+   - `knowledge status --target <target> --key <key> --namespace <namespace> --json`
+2. Run
+   `knowledge read --target <target> --key <key> --namespace <namespace> --locator <locator>`.
+   If it prints the note, capture that text again in the same namespace. The
+   publication is then complete, and you can stop here.
 3. Stop every other zmem command that uses this store.
 4. Save this text as a Python file, replace each name in angle brackets, and
    run it with the interpreter that runs `store.py`. `<scripts-dir>` is the
@@ -399,17 +403,23 @@ from knowledge.journal import KnowledgeJournal, journal_path_for_store
 
 note = {"target_id": "<target>", "logical_key": "<key>",
         "namespace": "<namespace>"}
-journal = KnowledgeJournal(journal_path_for_store(r"<store-dir>"))
-digest = journal.entry_for(**note).digest
-journal.mark(**note, digest=digest, state="quarantined")
+path = journal_path_for_store(r"<store-dir>")
+if not path.is_file():
+    sys.exit(f"no journal file at {path}: check the store folder")
+journal = KnowledgeJournal(path)
+entry = journal.entry_for(**note)
+if entry is None:
+    sys.exit(f"no journal entry for {note}: check the three names")
+journal.mark(**note, digest=entry.digest, state="quarantined")
 ```
 
-5. Capture a new text under the key.
+5. Capture a new text under the key, in the same namespace.
 
 The script changes one journal entry to `quarantined`. It stops with an error
-and changes nothing when the newest entry of the key has already ended. It does
-not change the store or a note file. Do not edit `journal.json` by hand: the
-script takes the lock of the journal and writes the file in one step.
+and changes nothing when a name or the folder is wrong, or when the newest
+entry of the key has already ended. It does not change the store or a note
+file. Do not edit `journal.json` by hand: the script takes the lock of the
+journal and writes the file in one step.
 
 ## Notes that change outside zmem
 
@@ -447,7 +457,9 @@ is, reports the true state of its own pointer, and adds a `warning` and
 `next_actions`. In a local capture, `journal_state` can then be null: the newest
 journal entry is the one of the other capture. Two local captures of the same
 text at the same time both succeed: one links the version, and the other one
-reports `noop`.
+reports `noop`. When the pointer was withdrawn or restored between their
+starts, one of them can stop and ask you to repeat it. It does not change the
+records of the other one.
 
 `knowledge reconcile` names the state of one note. It writes nothing without
 `--confirm`:
