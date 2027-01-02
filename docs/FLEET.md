@@ -1594,7 +1594,11 @@ all totals are equal. `unexpected` lists differences from before the cut.
 the queued work of both sides. `missing` under `unexpected` is confirmed loss.
 Edits that store no time of their own, such as a tag change, count as
 unexpected.
-Each link of a memory keeps its own time, so one memory can be in both lists.
+Each linked row that has a time keeps it, so one memory can be in both lists: a
+link, an occurrence, an episode membership, a contradiction record (the time of
+its links), and in SQLite an evidence link (the time of its evidence). An entity
+link, an expiry, and in PostgreSQL an evidence link have no time of their own, so
+a difference in them is always `unexpected`.
 
 The command reads the tables and columns from the store itself. It compares each
 one, unless `not_checked` in the report names it:
@@ -1619,7 +1623,8 @@ Each list shows at most 20 IDs or names, with the total. A store with more than
 
 A comparison is blocked when it is incomplete, when a queue cannot be read, when
 two records cannot be told apart, when a PostgreSQL side is a standby, when
-backend, schema, authority, or grants do not fit, when the manifest is older
+backend, schema, authority, or grants do not fit, when the manifest has an
+older format (write a new one with `plan --manifest-out`), when it is older
 than the cut or than 24 hours, when the candidate is the source itself, and when
 differences or uncertain work remain. A PostgreSQL source is recognized as the
 candidate only while its server has not restarted since the manifest. A dump or

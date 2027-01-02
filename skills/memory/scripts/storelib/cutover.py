@@ -97,7 +97,8 @@ _CONDITIONS = {
     "source_manifest_stale":
         "the manifest is more than 24 hours away from the present time",
     "source_manifest_unsupported":
-        "the source manifest has another format version",
+        "the source manifest has another format version; write a new one with "
+        "cutover plan --manifest-out",
     "source_not_active":
         "the settings of this process select another backend than the source",
     "target_incomplete": "the target database could not be read completely",
@@ -248,6 +249,12 @@ _TIME_OF = {
     "reservation_row": ("reservation", "expires_at", "reservation_id"),
 }
 _TIME_COLUMN_RE = re.compile(r"(.+_)?(at|ts)")
+# A contradiction record has the time of its links, in either direction. The
+# other linked rows without a time stay without one: the latest time of the
+# memory would hide an old loss behind newer work.
+_CONTRADICTION_LINKS = (
+    "l.relation = 'contradicts' AND (l.src_id = t.a AND l.dst_id = t.b "
+    "OR l.src_id = t.b AND l.dst_id = t.a)")
 _META_RECEIPTS = ("capture_backlog_receipt:", "correction_receipt:")
 
 
@@ -453,10 +460,17 @@ def _read_sqlite_table(conn, table: str, tables: set, rows: _Rows) -> None:
             if f"{table}.{item[1]}" not in left_out]
     names = [name for name, _, _ in info]
     selected = ", ".join(f"t.{_quoted(name)}" for name in names)
-    parent = _TIME_OF.get(table)
-    selected += (", NULL" if parent is None or parent[0] not in tables else
-                 f", (SELECT max(p.{parent[1]}) FROM {parent[0]} p "
-                 f"WHERE p.id = t.{parent[2]})")
+    # PostgreSQL has no evidence table, so this is not in _TIME_OF.
+    parent = (("evidence", "ts", "evidence_id") if table == "memory_evidence"
+              else _TIME_OF.get(table))
+    if table == "contradiction_authority" and "memory_link" in tables:
+        selected += (", (SELECT max(l.created_at) FROM memory_link l "
+                     f"WHERE {_CONTRADICTION_LINKS})")
+    elif parent is not None and parent[0] in tables:
+        selected += (f", (SELECT max(p.{parent[1]}) FROM {parent[0]} p "
+                     f"WHERE p.id = t.{parent[2]})")
+    else:
+        selected += ", NULL"
     keys = [index for index, (_, primary, _) in enumerate(info) if primary]
     if not keys:
         keys = [names.index(name) for name in _unique_key(
@@ -692,6 +706,9 @@ def _pg_table(table: str, columns: list) -> str:
         times = _names(item for item in kept if item[1])
         if times:
             at = f"extract(epoch FROM greatest({', '.join(times)}))::float8"
+        elif table == "contradiction_authority":
+            at = ("(SELECT extract(epoch FROM max(l.created_at))::float8 "
+                  f"FROM zmem_passive.memory_link l WHERE {_CONTRADICTION_LINKS})")
         elif table in _TIME_OF:
             parent, column, key = _TIME_OF[table]
             at = (f"(SELECT extract(epoch FROM p.{column})::float8 "
