@@ -491,6 +491,35 @@ def test_credential_in_a_namespace_is_refused_and_not_written():
         assert _traces(client, TOKEN_BODY) == []
 
 
+def test_a_correction_that_is_too_large_is_not_lost_silently():
+    """Issue #772 item 66: the hub would refuse it, so it is not queued."""
+    large = REMEMBER + " word" * 840_000
+    client, _hub_dir = _case("too-large")
+    env = _client_env(client)
+    # This hook keeps the text in the local queue, and says so.
+    output = _run_hook(env, large)
+    assert "too large" in output, output[:400]
+    assert "local correction queue" in output, output[:400]
+    assert _queued(env) == [], len(_queued(env))
+    kept = _files_with(client, large[-60:])
+    assert len(kept) == 1, kept
+
+    client, _hub_dir = _case("too-large-entry")
+    env = _client_env(client)
+    done = _run_python(env, [DEEPSEEK_ENTRY], json.dumps({
+        "kind": "correction", "text": large, "session": SESSION,
+        "namespace": NS}))
+    answer = json.loads(done.stdout)
+    hint = answer.pop("hint", "")
+    assert answer == {"ok": False, "retryable": False,
+                      "reason": "operation_too_large"}, answer
+    assert "too large" in hint and "ZMEM_NAMESPACE" not in hint, hint
+    assert _queued(env) == [], len(_queued(env))
+    # Another correction still goes through.
+    _run_hook(env, PLAIN)
+    assert len(_queued(env)) == 1, _queued(env)
+
+
 def test_retention_refusal_is_for_a_credential_in_remote_mode_only():
     client, _hub_dir = _case("retain-normal")
     answer, _error = _run_driver(_client_env(client), NS)
