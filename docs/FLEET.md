@@ -1594,6 +1594,7 @@ all totals are equal. `unexpected` lists differences from before the cut.
 the queued work of both sides. `missing` under `unexpected` is confirmed loss.
 Edits that store no time of their own, such as a tag change, count as
 unexpected.
+Each link of a memory keeps its own time, so one memory can be in both lists.
 
 The command reads the tables and columns from the store itself. It compares each
 one, unless `not_checked` in the report names it:
@@ -1605,7 +1606,7 @@ one, unless `not_checked` in the report names it:
 | `credits` | use counts, feedback, trust, tags, revisions, and expiry of a record |
 | `pending_work` | the receipts that settle retried operations, counted by table |
 | `other_records` | the rows of all other tables, and the position of a PostgreSQL sequence, counted by table |
-| `capabilities` | tables, columns, constraints, indexes, triggers, and functions; for PostgreSQL also owners, and the rights of the hub roles and PUBLIC |
+| `capabilities` | tables, columns, constraints, indexes, triggers, and functions; for PostgreSQL also row policies, owners, and the table, column and function rights of the hub roles and PUBLIC, with their grant options |
 
 Each list shows at most 20 IDs or names, with the total. A store with more than
 100,000 rows in one table is not compared, and the report is blocked.
