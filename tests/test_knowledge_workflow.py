@@ -853,7 +853,13 @@ class WithdrawalWindowTests(unittest.TestCase):
                         self._save(NOTE_V1)
                     other = (self._save if finished
                              else self._stopped_before_link)
-                    event = self._once(lambda: other(NOTE_V2))
+                    kept = []
+
+                    def run():
+                        other(NOTE_V2)
+                        kept.append(self._intent())
+
+                    event = self._once(run)
                     set_intent = self.env.delivery.set_intent
 
                     def late(**kwargs):
@@ -871,7 +877,80 @@ class WithdrawalWindowTests(unittest.TestCase):
                     self.assertEqual(self._latest().state, "applied")
                     self.assertEqual(self._intent()["row_id"],
                                      self._live().row_id)
+                    want = kept[0]
+                    if not finished:
+                        # This capture landed the stake of the other one: the
+                        # end state is new, and the stake itself is not.
+                        want = {**want, "row_id": self._live().row_id,
+                                "state": "advanced" if earlier else "created",
+                                "staked": False,
+                                "updated_at": self._intent()["updated_at"]}
+                    self.assertEqual(self._intent(), want,
+                                     "the record was replaced")
                     self.assertIs(self._save(NOTE_V2)["unchanged"], True)
+
+    def _same_text_with_another_stake(self, owner, name, before, finished):
+        """``before`` moves the pointer while a capture of NOTE_V2 runs, and
+        then another capture of that text stakes what it sees.  Returns the
+        reply, or the refusal, of the first one."""
+        other = self._save if finished else self._stopped_before_link
+        kept = []
+
+        def run():
+            before()
+            other(NOTE_V2)
+            kept.append((self._intent(), self.env.journal.entries()))
+
+        event, original = self._once(run), getattr(owner, name)
+
+        def late(*args, **kwargs):
+            event()
+            return original(*args, **kwargs)
+
+        with mock.patch.object(owner, name, late):
+            try:
+                reply = self._save(NOTE_V2)
+            except workflow.WorkflowError as exc:
+                reply = str(exc)
+        with self.subTest("record"):
+            self.assertEqual(self._intent(), kept[0][0])
+        with self.subTest("journal"):
+            self.assertEqual(self.env.journal.entries(), kept[0][1])
+        # The other capture is not disturbed: it can still land its stake.
+        landed = self._save(NOTE_V2)
+        self.assertEqual((landed["ok"], landed["version"]), (True, 2), landed)
+        self.assertIs(landed.get("unchanged", False), finished)
+        return reply
+
+    def test_same_text_staked_on_a_restored_row(self):
+        """First stake: no pointer.  Then a restore, and the other capture
+        stakes the restored row."""
+        for finished in (False, True):
+            with self.subTest(finished=finished):
+                self._fresh()
+                self._save(NOTE_V1)
+                self._end_pointer()
+                reply = self._same_text_with_another_stake(
+                    self.env.delivery, "set_intent",
+                    lambda: self._link_as_other(NOTE_V1, 1), finished)
+                self.assertIn("nothing was published", reply)
+
+    def test_same_text_staked_after_a_withdrawal(self):
+        """First stake: the live row.  Then it is withdrawn, and the other
+        capture stakes "no pointer"."""
+        for finished in (False, True):
+            with self.subTest(finished=finished):
+                self._fresh()
+                self._save(NOTE_V1)
+                reply = self._same_text_with_another_stake(
+                    store_knowledge, "link_pointer", self._end_pointer,
+                    finished)
+                self.assertEqual(reply["pointer"]["status"],
+                                 "noop" if finished else "cas_stale")
+                if not finished:
+                    self.assertEqual(reply["journal_state"], "pointer_queued")
+                    self.assertEqual(reply["next_actions"],
+                                     ["repeat this capture"])
 
     def test_record_of_another_capture_is_kept(self):
         """A repeated capture has a terminal entry, so another text can start
