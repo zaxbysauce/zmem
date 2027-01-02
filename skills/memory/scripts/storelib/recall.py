@@ -4899,6 +4899,7 @@ def _recall_memory_impl(
             if scopes is not None and row is not bridge:
                 row["tier"] = "project"
             # No tier search has checked the source file of a new row.
+            row.update(stale=False, _stale_note="")
             if row["source_hash"] and row["source_ref"].startswith("file:"):
                 current = _source_hash(row["source_ref"])
                 check = ("unavailable" if not current else

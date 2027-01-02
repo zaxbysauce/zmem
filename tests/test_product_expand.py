@@ -191,6 +191,13 @@ def test_literal():
         assert _ids(store.recall(*query, expand=False)) == [exact]
         opened = store.recall(*query)
         assert _ids(opened) == [exact] and _expansion(opened)["not_shown"] == 1, opened
+        # So do they if the question also has an identifier.
+        store.reviewed("parse_config", "load_config")
+        store.memory(3, "Merge queue reads load_config for its owner", confidence=0.3)
+        query = ("landing train parse_config owner", "--limit", "1")
+        assert _ids(store.recall(*query, expand=False)) == [exact]
+        opened = store.recall(*query)
+        assert _ids(opened) == [exact] and _expansion(opened)["not_shown"] == 1, opened
 
     # The identifier of the question stays the anchor.
     with _store() as store:
@@ -246,10 +253,12 @@ def test_every_identifier():
         store.reviewed("landing-train", "merge-queue")
         for number in (51, 52, 53, 54):
             store.memory(number, f"RFC-418: train timeout for client number {number}")
-        store.memory(1, "RFC-418: merge queue timeout for every client", confidence=0.3)
+        for number, name in ((1, "RFC-418"), (2, "RFC-418 and ADR-77-B")):
+            store.memory(number, f"{name}: merge queue timeout for every client",
+                         confidence=0.3)
         opened = store.recall(*query)
         report = _expansion(opened)
-        assert report["recovered"] == [] and report["not_shown"] == 0, opened
+        assert report["terms"] == [] and report["not_shown"] == 0, opened
 
     with _store() as store:
         uploads = _busy_store(store)
@@ -257,7 +266,12 @@ def test_every_identifier():
         both = store.memory(2, "RFC-418 and ADR-77: merge queue timeout", confidence=0.3)
         for mid in uploads:
             store.sql("UPDATE memory SET content = 'Train: ' || content WHERE id=?", mid)
-        assert _ids(store.recall(*query))[0] == both
+        # Many rows with the name alone do not push out the one that fits.
+        for number in range(100, 140):
+            store.memory(number, f"Merge queue {number}")
+        opened = store.recall(*query)
+        assert _ids(opened)[0] == both and _expansion(opened)["terms"] == [
+            {"query": "landing train", "reviewed": ["merge-queue"]}], opened
 
 
 def test_identifier_in_reviewed_phrase():
@@ -353,6 +367,8 @@ def test_changed_source():
         target = store.memory(1, "Merge queue opens daily", confidence=0.6)
         source = store.folder / "notes.md"
         source.write_text("new words", encoding="utf-8")
+        row = store.recall("landing train", "--limit", "2")["results"][0]
+        assert row["id"] == target and row["stale"] is False and row["_stale_note"] == ""
         store.sql("UPDATE memory SET source_ref=?, source_hash=? WHERE id=?",
                   f"file:{source}", "0" * 16, target)
         row = store.recall("landing train", "--limit", "2")["results"][0]
