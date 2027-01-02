@@ -611,13 +611,13 @@ class DatasetExportTest(_StoreCase):
                     target.parent.mkdir(parents=True, exist_ok=True)
                     target.write_bytes(blob)
                 published = self.manifest(str(upload))
-                self.assertEqual(
-                    pq.read_table(upload / "data" / "memories-000.parquet").schema.names,
-                    schema.names)
                 result = ds.import_dataset(
                     str(upload), revision=published["source_snapshot_hash"],
                     dest_dir=os.path.join(self.tmp, f"older-copy-{number}"))
                 self.assertEqual(result["memories"], 1 if held else 2)
+                self.assertEqual(
+                    pq.read_table(upload / "data" / "memories-000.parquet").schema.names,
+                    schema.names)
 
     def test_hub_import_accepts_commit_sha_revision(self):
         """F-002 regression: an hf:// source's revision is the repo's
