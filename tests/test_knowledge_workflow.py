@@ -696,7 +696,7 @@ class WithdrawalWindowTests(unittest.TestCase):
                     self.assertIn("retry again", reply["error"])
                     self.assertTrue(self._run(workflow.retry)["ok"])
 
-    # -- an older withdrawn version (issue 772, item 71)
+    # -- an older withdrawn version
 
     @staticmethod
     def _once(event):
@@ -811,7 +811,7 @@ class WithdrawalWindowTests(unittest.TestCase):
         self.assertEqual((again["pointer"]["status"], again["version"]),
                          ("advanced", 3))
 
-    # -- a restore next to a capture of new text (item 73)
+    # -- a restore next to a capture of new text
 
     def test_restore_during_a_capture_of_new_text_wins(self):
         for resumed in (True, False):
@@ -836,7 +836,7 @@ class WithdrawalWindowTests(unittest.TestCase):
                 self.assertEqual((landed["pointer"]["status"],
                                   landed["version"]), ("advanced", 2))
 
-    # -- two captures at the same time (item 72)
+    # -- two captures at the same time
 
     def _intent(self):
         return self.env.delivery.get_intent(

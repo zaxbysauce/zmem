@@ -473,8 +473,8 @@ BOM = "\ufeff"
 
 
 def _only_a_mark(world: _World) -> None:
-    """A save that only adds a byte order mark has no new text (issue 772,
-    item 57); the same holds for a save that only changes line ends."""
+    """A save that only adds a byte order mark has no new text.
+    The same holds for a save that only changes line ends."""
     for number, same in enumerate((BOM + V1, V1.replace("\n", "\r\n"),
                                    BOM + V1.replace("\n", "\r\n"))):
         key = "mark-%d" % number
@@ -978,7 +978,7 @@ def _retired_meanwhile(world: _World) -> None:
 
 def _older_version(world: _World) -> None:
     """Two versions were withdrawn.  The older one stays withdrawn, and the
-    newer one can still be restored (issue 772, item 71)."""
+    newer one can still be restored."""
     key = "older"
     world.publish(key, V1)
     world.retire(key)
@@ -1051,7 +1051,7 @@ def _wrong_names(world: _World) -> None:
 
 
 def _lost_text(world: _World) -> None:
-    """A publication stopped and nobody has its text (item 58)."""
+    """A publication stopped and nobody has its text."""
     key = "lost"
     assert world.capture(
         key, V1, action=["before-create", "stop"]).code == DRIVER_STOP
