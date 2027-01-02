@@ -263,6 +263,7 @@ _STAKE_OPEN_STATES = ("staked", "pending", "queued")
 
 _REPEAT_OTHER = "if the other capture of this note is unfinished, repeat it"
 _REPEAT_THIS = "repeat this capture"
+_CAPTURE_AGAIN = "capture this text again if it must still replace the note"
 
 # The monotone forward chain of ONE attempt's publication states
 # (quarantined is deliberately absent — an operator quarantine is never a
@@ -885,7 +886,8 @@ def capture(*, target_id: str, logical_key: str, text: str,
     # attempt's own verdict is only provable against the AUTHORITATIVE
     # pointer (exact version+digest+locator — see the cas_stale
     # reconciliation below); a pointer another writer moved is never
-    # silently superseded by a re-observation.
+    # silently superseded by a re-observation.  After that attempt reported
+    # cas_stale, the stake stays only for knowledge retry (_end_attempt).
     if withdrawn is not None:
         version = withdrawn.version  # no stake: nothing will be linked
     elif (prior_intent is not None
@@ -1069,8 +1071,7 @@ def capture(*, target_id: str, logical_key: str, text: str,
             return {"first": [], "then": [_REPEAT_THIS]} \
                 if failed and unfinished else {}
         return {"first": [_REPEAT_OTHER] if unfinished else [],
-                "then": ["capture this text again if it must still replace "
-                         "the note"] if failed else []}
+                "then": [_CAPTURE_AGAIN] if failed else []}
 
     def _report_rival(reply: dict[str, Any],
                       recorded: dict[str, list[str]]) -> dict[str, Any]:
@@ -1089,14 +1090,20 @@ def capture(*, target_id: str, logical_key: str, text: str,
     def _end_attempt(state: str, **changes: Any) -> dict[str, Any]:
         """Record that this attempt failed for good, and end its journal
         entry.  Captures of the same text share that entry: when another one
-        owns the delivery record now, the entry is left to it."""
+        owns the delivery record now, the entry is left to it.
+
+        The stake is kept for ``knowledge retry``, which needs a quarantined
+        entry.  When the entry has another end, for example because this text
+        was published before, the next capture takes a new stake."""
         recorded = _record_delivery(state, **changes)
         owner = delivery.get_intent(ref, namespace=namespace) or {}
         if owner == held or owner.get("digest") != document.digest:
-            _journal_quarantine(
+            ended = _journal_quarantine(
                 tracked_journal, target_id=target_id,
                 logical_key=logical_key, namespace=namespace,
                 digest=document.digest)
+            if owner == held and ended != "quarantined":
+                recorded = _record_delivery(state, staked=False, **changes)
         return recorded
 
     # 5. The pointer.
@@ -1206,9 +1213,13 @@ def capture(*, target_id: str, logical_key: str, text: str,
                     "run knowledge retry"
                     if envelope["journal_state"] == "quarantined"
                     else _REPEAT_THIS]
-            elif (expected_row_id is None and landed is not None
-                    and landed.full_sha256 != document.digest
-                    and envelope["journal_state"] in (None, *TERMINAL_STATES)):
+            elif envelope["journal_state"] in (None, "applied"):
+                # No stake is kept: the next capture takes a new one.
+                envelope["next_actions"] = [_CAPTURE_AGAIN]
+            elif (envelope["journal_state"] == "quarantined"
+                    and landed is not None
+                    and landed.row_id != expected_row_id
+                    and landed.full_sha256 != document.digest):
                 # Published or restored meanwhile: a retry cannot win.
                 envelope["next_actions"] = [
                     "capture the text of the live version under this key, "
