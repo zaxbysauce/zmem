@@ -83,6 +83,25 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
+- **A secret rescan reaches installed procedures, and large queues get sent**
+  ([#772](https://github.com/zaxbysauce/zmem/issues/772)):
+  - `rescan-secrets --apply` moves an installed procedure out of use when one of
+    its memories was redacted, withdrawn or got new tags. It exits with 6 and
+    names the procedure when it cannot do that.
+  - It names the new place of each procedure that it moved. The moved copy keeps
+    its text, so it can still hold a secret.
+  - It names skills from `promote` whose memory is no longer live, and `zmem-*`
+    skills that it cannot check. It does not move or delete them.
+  - The flush to a hub also splits the queue by size. Only a write that is too
+    large alone is refused.
+  - `ops-flush --local` sends `depends_on`, and an operation can name an
+    operation of an earlier batch.
+  - The queue keeps the ID of a known operation as it is. Before, it masked the
+    ID as a possible secret, so the hub could not find the operation.
+  - A queued operation with a damaged `depends_on` is refused alone. Before, the
+    local flush applied it without its dependency.
+  - An operation that the hub refuses no longer stops each later flush.
+
 - **`purge` and read-only commands handle three rare cases**
   ([#772](https://github.com/zaxbysauce/zmem/issues/772)):
   - `purge --scrub-backups` prints a WARNING when the only proof that a backup is

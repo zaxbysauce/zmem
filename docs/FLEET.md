@@ -634,7 +634,7 @@ and recovery require operator review.
 Queue text is redacted before disk, owner-only, ASCII-escaped, and read
 on JSONL line boundaries. The projected queue limit defaults to 10 MiB
 and pending rows age out after seven days unless configured otherwise.
-The broker flushes up to 256 operations per chunk inside the caller's
+The broker flushes up to 256 operations and about 4 MiB per chunk inside the caller's
 remaining monotonic deadline. The hub's `apply_ops` (MCP tool and
 `store.py apply-ops --in <jsonl-or-->`) applies each batch under ONE
 transaction, idempotently by `(op_id, principal)` (the schema-19
@@ -680,9 +680,33 @@ To see every outcome, run
 `edited skill kept active: <name>` means a user edited that installed skill, so
 it was kept and stays active. A dependent op names `id_or_dep` = an op_id, resolved
 through the canonical-id map so a supersede follows the id the hub
-actually assigned (within the same batch; a dependency committed by an
-EARLIER batch is `blocked`, and the queue entry is retired with that
-receipt rather than retried).
+actually assigned. An op of an earlier batch is found in `applied_ops` (issue
+#772). The same is true for `depends_on`. These rules apply:
+
+- Only a committed op of the same principal is found. An op of another
+  principal answers as an unknown ID (`target_missing` or `blocked`).
+- All callers without a principal map (legacy tokens, the local CLI) share one
+  scope in `applied_ops`, the empty principal. One of them can name an op of
+  another. The namespace check still refuses a memory outside its namespaces.
+- The engine looks for an ID in this order: the ops of the same batch, the
+  memories, the ops of earlier batches.
+- The namespace and capability checks run on the memory that was found.
+- A dependency that is not committed gives `blocked`, and the queue entry is
+  retired with that receipt. It stays in the queue only while its dependency
+  waits for a vector.
+- An op that names another op only in `id_or_dep` does not wait for it. When the
+  named op is not committed, it gets `target_missing` and is not sent again.
+- The queue masks a target that looks like a secret, and an op ID (32 hex
+  characters) does. It keeps the ID of an op that is still in the queue file, and
+  the ID in `depends_on`. A delivered op stays in the file until it ages out
+  (seven days unless configured otherwise). A masked target gets `target_missing`.
+- `ops-enqueue` has no option for `depends_on`. So it can name only an op that is
+  still in the queue file, and the new op does not wait for that op. Only a
+  caller of `opqueue.enqueue` can give `depends_on`.
+- A `depends_on` that is not text, is empty or is not valid UTF-8 (damaged queue
+  file) is refused with `invalid_operation`. The ops that depend on that op are
+  `blocked`. An ID that nobody knows gives `blocked`.
+- A hub without this change finds only the ops of the same batch.
 
 Capabilities (#281's deferred enforcement): `update`/`supersede`/
 `invalidate` require `mutate` (or `admin`) for non-legacy principals —
@@ -1002,7 +1026,11 @@ never swallowed or reported at the wrong granularity.
   A remote flush marks such a queued operation `rejected` with
   `invalid_operation` and sends the others. The engine answers `bad_op` for an
   operation ID or a target ID that SQLite cannot store, and applies the rest of
-  the batch. The hub answers `bad_op` itself when the operation ID, its kind, `depends_on`,
+  the batch. A remote flush also splits the queue below the 4 MiB request limit of
+  the hub. It marks an operation that is too large for a request of its own
+  `rejected` with `operation_too_large`, and sends the others (issue #772). An
+  operation that depends on a refused one is `blocked`.
+  The hub answers `bad_op` itself when the operation ID, its kind, `depends_on`,
   the target ID, the namespace or an identity field of a `knowledge_link`
   (`target`, `key`, `locator`, `expected_row_id`) is not valid UTF-8.
   The receipt of a bad operation ID has `op_id: null`, and its `detail` gives
@@ -1016,9 +1044,9 @@ never swallowed or reported at the wrong granularity.
 - **The local flush preserves completed chunks.** `ops-flush --local`
   splits the queue at 256 operations and at the 4 MiB input limit of
   `apply-ops`. An operation that is above that limit alone is refused with
-  `operation_too_large`, and the others are applied (issue #768). An operation
-  whose `id_or_dep` names an operation of an earlier chunk gets `target_missing`,
-  after a split by count or by size. The flush
+  `operation_too_large`, and the others are applied (issue #768). It sends
+  `depends_on`, and an operation finds its dependency in an earlier chunk or an
+  earlier flush (issue #772). The flush
   marks each chunk's receipts before starting another. It stops at its
   total budget or a failing chunk and returns exit 1 with `ok: false`.
   Earlier receipts stay marked.
