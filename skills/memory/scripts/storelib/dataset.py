@@ -51,8 +51,13 @@ from pathlib import Path
 from .schema import GLOBAL_NAMESPACE, init_db, migrate
 from .schema import _host
 from storelib import generation as _store_generation
+from storelib.path_pattern import normalize_pattern
 
 DATASET_SCHEMA_VERSION = 1
+# A dataset with a path pattern (issue #738) has its own version, so that an
+# importer that does not know the column refuses it and does not drop the
+# pattern without a word. All other datasets stay at version 1.
+DATASET_PATH_PATTERN_VERSION = 2
 GENERATOR_REVISION = "zmem-dataset-v1"
 REDACTION_POLICY_VERSION = "egress-scan-v1"
 DATASET_FORMAT_PARQUET = "parquet"
@@ -70,6 +75,7 @@ MEMORY_COLUMNS = (
     "supersede_reason", "update_of", "merged_from", "applied_count",
     "violated_count", "retrieval_count", "surfaced_count", "ingestion_ts",
     "last_retrieved", "last_surfaced", "taint", "trust_score", "state_rev",
+    "path_pattern",
 )
 # Governance fields the canonical store does not persist; the dataset layer
 # serializes them as JSON null and never invents values.
@@ -85,7 +91,7 @@ MEMORY_DATASET_COLUMNS = (
     "merged_from", "applied_count", "violated_count", "retrieval_count",
     "surfaced_count", "ingestion_ts", "last_retrieved", "last_surfaced",
 ) + MEMORY_GOVERNANCE_FIELDS + ("export_snapshot_id", "generator_revision",
-                                "row_checksum", "state_rev")
+                                "row_checksum", "state_rev", "path_pattern")
 EPISODE_COLUMNS = ("id", "namespace", "started_at", "ended_at",
                    "summary_memory_id", "token_count")
 MEMBER_COLUMNS = ("episode_id", "memory_id", "added_at")
@@ -222,10 +228,10 @@ def _import_pyarrow():
         raise DatasetError("pyarrow is required for export-dataset") from exc
 
 
-def _parquet_schema(family: str, pa):
+def _parquet_schema(family: str, pa, names):
     types = _FAMILY_TYPES[family]
     fields = []
-    for col in _FAMILY_COLUMNS[family]:
+    for col in names:
         if types.get(col) == "double":
             fields.append(pa.field(col, pa.float64()))
         elif types.get(col) == "int64":
@@ -241,10 +247,13 @@ def _write_family(export_dir: Path, family: str, rows: list[dict],
     stem = _FAMILY_FILES[family]
     if fmt == DATASET_FORMAT_PARQUET:
         pa, pq = _import_pyarrow()
-        schema = _parquet_schema(family, pa)
+        # A published older export has checksums over its own columns only, so
+        # a column that none of its rows has must not appear as null.
+        names = [col for col in _FAMILY_COLUMNS[family]
+                 if not rows or any(col in row for row in rows)]
+        schema = _parquet_schema(family, pa, names)
         schema = schema.with_metadata({"created_by": GENERATOR_REVISION.encode()})
-        columns = {col: [row.get(col) for row in rows]
-                   for col in _FAMILY_COLUMNS[family]}
+        columns = {col: [row.get(col) for row in rows] for col in names}
         table = pa.table(columns, schema=schema)
         pq.write_table(table, export_dir / "data" / f"{stem}.parquet",
                        compression="zstd", use_dictionary=False,
@@ -430,7 +439,9 @@ def export_dataset(conn: sqlite3.Connection, *, out_dir: str,
         if not isinstance(row.get("id"), str)
         or not _INGEST_ID_RE.fullmatch(row["id"]))
     manifest = {
-        "schema_version": DATASET_SCHEMA_VERSION,
+        "schema_version": (DATASET_PATH_PATTERN_VERSION
+                           if any(row["path_pattern"] for row in memory_rows)
+                           else DATASET_SCHEMA_VERSION),
         "source_snapshot_hash": source_snapshot_hash,
         "namespaces": namespaces,
         "redaction_policy_version": REDACTION_POLICY_VERSION,
@@ -1088,11 +1099,13 @@ def import_dataset(source: str, *, revision: str, dest_dir: str,
         source_path = Path(source)
 
     manifest = load_manifest(source_path)
-    if manifest.get("schema_version") != DATASET_SCHEMA_VERSION:
+    if manifest.get("schema_version") not in (
+            DATASET_SCHEMA_VERSION, DATASET_PATH_PATTERN_VERSION):
         raise DatasetError(
             "unsupported dataset schema_version "
             f"{manifest.get('schema_version')!r} "
-            f"(expected {DATASET_SCHEMA_VERSION})")
+            f"(expected {DATASET_SCHEMA_VERSION} or "
+            f"{DATASET_PATH_PATTERN_VERSION})")
     # F-002: for LOCAL sources the revision IS the manifest's
     # source_snapshot_hash and equality is the pin. For HUB sources the
     # revision is the repo's 40-char commit SHA — already exact-pinned by
@@ -1192,6 +1205,13 @@ def import_dataset(source: str, *, revision: str, dest_dir: str,
                 f"dataset refused: memory id {row.get('id')!r} carries "
                 "state_rev that is not a non-negative integer no greater than "
                 f"{STATE_REV_MAX}; import refused")
+        try:
+            pattern = row.get("path_pattern")
+            row["path_pattern"] = ("" if pattern is None or pattern == ""
+                                   else normalize_pattern(pattern))
+        except ValueError as exc:
+            raise DatasetError(f"dataset refused: memory id {row.get('id')!r}: "
+                               f"{exc}; import refused") from None
     available = {row["namespace"] for row in memories}
     if namespace is not None and namespace not in available:
         raise DatasetError("namespace absent")

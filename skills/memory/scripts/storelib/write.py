@@ -29,6 +29,7 @@ except ImportError:
 
 from storelib.entity import link_memory_entities, relink_memory, split_tag_tokens
 from storelib.links import TRUST_DELTA_SUPPORTS, adjust_trust, generate_links_on_write
+from storelib.path_pattern import has_column, normalize_pattern, usable_pattern
 from storelib.prepared_embedding import (
     PreparedEmbedding, VectorPreparationUnavailable, prepare_embedding,
     prepare_nested_embedding,
@@ -1166,7 +1167,9 @@ def quarantine_import_row(data_dir: str | Path, row: dict, *, reason: str,
                 return [sanitize(item) for item in value]
             return value
         try:
-            row = sanitize(row)
+            # A peer may not set a path pattern, so the record has none.
+            row = sanitize({key: value for key, value in row.items()
+                            if key != "path_pattern"})
         except (CapturePolicyRefusal, AutoCaptureRuntimeError, RecursionError):
             return None
     stamp = now if now is not None else now_iso()
@@ -2249,6 +2252,7 @@ def add_memory(
     _prepared_embedding: PreparedEmbedding | None = None,
     _capture_op_id: str | None = None,
     _scoped_add: bool = False,
+    path_pattern: str = "",
 ) -> WriteResult:
     # #179 (issue #179, Workstream K PR 8): the two append-only card controls.
     # Both are appended AFTER the live keyword set (the #177/#178 signature
@@ -2312,6 +2316,8 @@ def add_memory(
     # form — refuse it (reason unredactable_secret) so the auto-mode CLI
     # caller quarantines it instead of losing it to a ContentTooLarge error
     # (review round: a harvest row at exactly MAX was durably lost this way).
+    if path_pattern:
+        path_pattern = normalize_pattern(path_pattern)
     pre_policy_len = len(content)
     content, source_ref, tags, warns = prepare_add_content(
         content=content,
@@ -2379,6 +2385,8 @@ def add_memory(
                 or _prepared_embedding is not None or _knowledge_cap is not None
                 or force_append or update_of is not None or not link_attr_propagate):
             raise ValueError("capture operation ID requires a standalone automatic add")
+        if path_pattern:
+            raise ValueError("a keyed automatic capture cannot carry a path pattern")
         from storelib.capture_write import submit
 
         # The queue contains only the policy-screened, validated write intent.
@@ -2486,9 +2494,19 @@ def add_memory(
             kept_expiry = conn.execute(
                 "SELECT expiry_class, inject_until FROM memory_expiry WHERE memory_id=?",
                 (existing["id"],)).fetchone()
+            kept_pattern = conn.execute(
+                "SELECT path_pattern FROM memory WHERE id=?",
+                (existing["id"],)).fetchone()[0]
             if started_tx:
                 _commit(conn)
             report_left_out_tags(left_out, existing["id"])
+            if path_pattern and kept_pattern != path_pattern:
+                note = ("the supplied path pattern was not applied to existing "
+                        f"memory {existing['id']}; set it with update --id ... "
+                        "--path-pattern")
+                print(f"[zmem] dedup: {note}")
+                warns.append({"type": "path_pattern_not_applied",
+                              "keeper": existing["id"], "message": note})
             # v15 (#173 PR-review F03): a dedup fold keeps the KEEPER's expiry
             # metadata (the v12 corroboration-only precedent) — make the
             # discard of the caller's resolved pair VISIBLE instead of silent.
@@ -2577,12 +2595,12 @@ def add_memory(
                (id, namespace, type, content, tags, source_ref, source_hash,
                 confidence, signal, valid_from, superseded_at, ingestion_ts,
                 retrieval_count, last_retrieved, embedding, embedding_model, embedded_at,
-                content_norm, valid_until, update_of, taint)
-               VALUES (?,?,?,?,?,?,?,?,?,?,NULL,?,0,?,?,?,?,?,'', ?, ?)""",
+                content_norm, valid_until, update_of, taint, path_pattern)
+               VALUES (?,?,?,?,?,?,?,?,?,?,NULL,?,0,?,?,?,?,?,'', ?, ?, ?)""",
             (mid, namespace, type_, content, tags, source_ref, shash,
              confidence, signal, valid_from, ts, ts, emb, emb_model,
              ts if emb is not None else None, _normalize_content(content),
-             update_of or "", taint),
+             update_of or "", taint, path_pattern),
         )
         _clear_content_norm_dirty(conn, mid)
         # Insert into vec0 table if we have an embedding.
@@ -2728,6 +2746,31 @@ SUBJECT_MAX_EXACT_CANDIDATES = 32
 # Signal rank for merge: higher = stronger.
 
 _SIGNAL_RANK = {"test": 5, "compile": 4, "lint": 3, "reviewer": 2, "user": 2, "none": 1}
+
+
+def _equal_row_with_pattern(conn, *, namespace: str, mid: str, content: str, tags,
+                            type_, pattern: str, durable_only: bool) -> str | None:
+    """A live row with equal text and this path pattern, or None (#738).
+
+    The usual search for a keeper does not read patterns. Of two rows with equal
+    text it can give the one with another pattern.
+    """
+    from storelib.consolidate import dedup_polarity_conflict
+
+    rows = conn.execute(
+        "SELECT id, content, tags, type FROM memory "
+        "WHERE namespace=? AND content_norm=? "
+        "AND superseded_at IS NULL AND id<>? "
+        "AND (source_ref IS NULL OR source_ref NOT LIKE 'knowledge:%') "
+        f"{_DURABLE_KEEPER_FILTER if durable_only else ''}"
+        "AND path_pattern=? ORDER BY rowid LIMIT ?",
+        (namespace, _normalize_content(content), mid, pattern,
+         SUBJECT_MAX_EXACT_CANDIDATES)).fetchall()
+    admitted = _subject_admit([(row, 1.0) for row in rows], tags, type_,
+                              emit=False, content=content)
+    if not admitted or dedup_polarity_conflict(conn, admitted[0][0]["id"], content):
+        return None
+    return admitted[0][0]["id"]
 
 
 def _subject_admit(ranked, tags, type_, emit: bool = True,
@@ -3153,6 +3196,7 @@ def update_memory(
     exempt_values: frozenset[str] = frozenset(),
     _legacy_metadata_repair: bool = False,
     _prepared_embedding: PreparedEmbedding | None = None,
+    path_pattern: str | None = None,
 ) -> tuple[WriteResult, bool]:
     """Append-only knowledge update (issue #59, 4.2): create a NEW live row
     that replaces ``mid``, tombstone ``mid``, and link the new row back to it
@@ -3183,6 +3227,10 @@ def update_memory(
     ``created_new=False``; append-only history still holds (the old row is
     tombstoned) and ``update_of`` is then not written (there is no new row).
 
+    ``path_pattern`` (issue #738): None inherits the pattern of the old row,
+    "" clears it. An update never folds into a row without its pattern, because
+    the pattern would be lost.
+
     Returns ``(result_id, created_new)``. Raises ContentTooLarge for oversize
     content (CLI exit 1, mirroring ``add``), CapturePolicyRefusal for a
     capture-policy refusal, ValueError for unknown / already-superseded ids,
@@ -3210,6 +3258,9 @@ def update_memory(
     normalized_reason = " ".join(supersede_reason.split()).casefold()
     if normalized_reason not in {"updated", "explicit correction"}:
         raise ValueError("update reason must be 'updated' or 'explicit correction'")
+
+    if path_pattern:
+        path_pattern = normalize_pattern(path_pattern)
 
     # Resolve the old row first — everything else refuses against it.
     old = conn.execute("SELECT * FROM memory WHERE id=?", (mid,)).fetchone()
@@ -3384,6 +3435,9 @@ def update_memory(
             source_ref if source_ref is not None else locked["source_ref"])
         conf_eff = confidence if confidence is not None else locked["confidence"]
         sig_eff = signal if signal is not None else locked["signal"]
+        # An inherited pattern that is no longer allowed is left out.
+        pattern_eff = (path_pattern if path_pattern is not None
+                       else usable_pattern(locked["path_pattern"]))
 
         # The card guards re-run against the LOCKED row (an ordinary row
         # that concurrently became a card, or a card whose watermark moved,
@@ -3711,6 +3765,20 @@ def update_memory(
                         "the update lands as its own live row"
                     )
                     existing = None
+        # Two rows with different patterns never merge; "" is a pattern here.
+        if existing and conn.execute(
+                "SELECT path_pattern FROM memory WHERE id=?",
+                (existing["id"],)).fetchone()[0] != pattern_eff:
+            twin = _equal_row_with_pattern(
+                conn, namespace=ns, mid=mid, content=content_eff, tags=tags_eff,
+                type_=type_eff, pattern=pattern_eff,
+                durable_only=durable_keeper_only)
+            if twin:
+                existing, dedup_sim, fold_is_exact = {"id": twin}, 1.0, True
+            else:
+                print(f"[zmem] update fold skipped: {existing['id']} has another "
+                      "path pattern than this update; rows stay separate")
+                existing = None
         if existing:
             dup_id = existing["id"]
             # v15 (#173 PR-review F04): an EXPLICIT expiry request must not be
@@ -3883,12 +3951,12 @@ def update_memory(
                (id, namespace, type, content, tags, source_ref, source_hash,
                 confidence, signal, valid_from, superseded_at, ingestion_ts,
                 retrieval_count, last_retrieved, embedding, embedding_model, embedded_at,
-                content_norm, valid_until, update_of, taint)
-               VALUES (?,?,?,?,?,?,?,?,?,?,NULL,?,0,?,?,?,?,?,'',?,?)""",
+                content_norm, valid_until, update_of, taint, path_pattern)
+               VALUES (?,?,?,?,?,?,?,?,?,?,NULL,?,0,?,?,?,?,?,'',?,?,?)""",
             (new_id, ns, type_eff, content_eff, tags_eff, source_ref_eff, shash,
              conf_eff, sig_eff, ts, ts, ts, emb, emb_model,
              ts if emb is not None else None, _normalize_content(content_eff),
-             mid, incoming_taint),
+             mid, incoming_taint, pattern_eff),
         )
         _clear_content_norm_dirty(conn, new_id)
         if emb is not None:
@@ -4028,9 +4096,11 @@ def rescan_secrets(conn: sqlite3.Connection, *, apply: bool) -> dict:
     import io as _io
     import json as _json
 
+    # The dry run can read a store from before v21, which has no such column.
+    pattern_column = "path_pattern" if has_column(conn) else "''"
     rows = conn.execute(
-        "SELECT id, content, tags, source_ref FROM memory "
-        "WHERE superseded_at IS NULL ORDER BY id ASC"
+        f"SELECT id, content, tags, source_ref, {pattern_column} AS path_pattern "
+        "FROM memory WHERE superseded_at IS NULL ORDER BY id ASC"
     ).fetchall()
     candidates: list[tuple[str, str, str, str]] = []
     # PR1 review round: reserved pointer rows never route through
@@ -4106,6 +4176,10 @@ def rescan_secrets(conn: sqlite3.Connection, *, apply: bool) -> dict:
             exempt.add(restored)
         return valid, frozenset(exempt)
 
+    def _bad_pattern(row) -> bool:
+        """update_memory leaves such a pattern out of the new row."""
+        return bool(row["path_pattern"]) and not usable_pattern(row["path_pattern"])
+
     for row in rows:
         content = row["content"] or ""
         tags = row["tags"] or ""
@@ -4127,7 +4201,7 @@ def rescan_secrets(conn: sqlite3.Connection, *, apply: bool) -> dict:
                 continue
             raise
         if (new_content != content or new_tags != tags
-                or new_source_ref != source_ref):
+                or new_source_ref != source_ref or _bad_pattern(row)):
             if is_pointer:
                 pointer_suspects.append(
                     (row["id"],
@@ -4179,7 +4253,7 @@ def rescan_secrets(conn: sqlite3.Connection, *, apply: bool) -> dict:
                 # installed (review rounds 5 and 8: content AND tags AND
                 # source_ref drift).
                 cur = conn.execute(
-                    "SELECT content, tags, source_ref FROM memory "
+                    "SELECT content, tags, source_ref, path_pattern FROM memory "
                     "WHERE id=? AND superseded_at IS NULL", (mid,)).fetchone()
                 if cur is None:
                     continue
@@ -4194,7 +4268,8 @@ def rescan_secrets(conn: sqlite3.Connection, *, apply: bool) -> dict:
                         exempt_values=exempt_now))
                 if (new_content == (cur["content"] or "")
                         and new_tags == (cur["tags"] or "")
-                        and new_source_ref == (cur["source_ref"] or "")):
+                        and new_source_ref == (cur["source_ref"] or "")
+                        and not _bad_pattern(cur)):
                     continue
                 _res, created_new = update_memory(
                     conn,

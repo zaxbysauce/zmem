@@ -1768,7 +1768,8 @@ dead process no longer blocks every command for the 300 s stale window.
 a fresh snapshot) to `ZMEM_BACKUP_DIR` (default `<store dir>/backups`,
 off-volume recommended); `store.py restore` is the inverse ladder. To
 recover from a bad migration, stop zmem sessions, restore the newest good
-snapshot, and re-run; `import-store.py` additionally builds a sanitized
+snapshot, and re-run (an older client refuses a newer store as the destination,
+so first move the store away, see [CUTOVER.md](CUTOVER.md)); `import-store.py` additionally builds a sanitized
 copy with the destination replaced only after the store copy succeeds —
 a failure in the copy or its gates never touches the prior store, though a
 failure in the LATER `core.md` swap can leave the new store installed
@@ -2228,6 +2229,14 @@ byte-identical under the policy (pinned by the real-model parity gate in CI).
 cost of a recall (interpreter/imports, sqlite_vec, model/tokenizer read+hash,
 session construction, inference, SQL) against a fresh fixture store; it refuses
 to open an existing store and forces `ZMEM_MODEL_AUTODOWNLOAD=0`.
+
+#### Path patterns
+
+`store.py add --path-pattern 'migrations/**'` ties a memory to files. The
+pre-tool recall then delivers it when a tool is about to change a matching file
+of the project, even when the text of the memory does not match. All other
+checks stay, and at most two such rows are added for each call. Local mode only.
+See [the rules](skills/memory/references/cli-reference.md#path-patterns).
 
 #### Local obligations and passive recall receipts
 
