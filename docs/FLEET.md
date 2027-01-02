@@ -1624,7 +1624,7 @@ Edits that store no time of their own, such as a tag change, count as
 unexpected.
 Each linked row that has a time keeps it, so one memory can be in both lists: a
 link, an occurrence, an episode membership, a contradiction record (the time of
-its links), and in SQLite an evidence link (the time of its evidence). An entity
+its first link), and in SQLite an evidence link (the time of its evidence). An entity
 link, an expiry, and in PostgreSQL an evidence link have no time of their own, so
 a difference in them is always `unexpected`.
 

@@ -249,9 +249,10 @@ _TIME_OF = {
     "reservation_row": ("reservation", "expires_at", "reservation_id"),
 }
 _TIME_COLUMN_RE = re.compile(r"(.+_)?(at|ts)")
-# A contradiction record has the time of its links, in either direction. The
-# other linked rows without a time stay without one: the latest time of the
-# memory would hide an old loss behind newer work.
+# A contradiction record is made with the first link of its pair, in either
+# direction, so it has the time of that link. The other linked rows without a
+# time stay without one: the latest time of the memory would hide an old loss
+# behind newer work.
 _CONTRADICTION_LINKS = (
     "l.relation = 'contradicts' AND (l.src_id = t.a AND l.dst_id = t.b "
     "OR l.src_id = t.b AND l.dst_id = t.a)")
@@ -464,8 +465,11 @@ def _read_sqlite_table(conn, table: str, tables: set, rows: _Rows) -> None:
     parent = (("evidence", "ts", "evidence_id") if table == "memory_evidence"
               else _TIME_OF.get(table))
     if table == "contradiction_authority" and "memory_link" in tables:
-        selected += (", (SELECT max(l.created_at) FROM memory_link l "
-                     f"WHERE {_CONTRADICTION_LINKS})")
+        # An imported time can have an offset, so text order is not time order.
+        selected += (", (SELECT l.created_at FROM memory_link l "
+                     f"WHERE {_CONTRADICTION_LINKS} "
+                     "ORDER BY julianday(l.created_at) IS NULL, "
+                     "julianday(l.created_at) LIMIT 1)")
     elif parent is not None and parent[0] in tables:
         selected += (f", (SELECT max(p.{parent[1]}) FROM {parent[0]} p "
                      f"WHERE p.id = t.{parent[2]})")
@@ -707,7 +711,7 @@ def _pg_table(table: str, columns: list) -> str:
         if times:
             at = f"extract(epoch FROM greatest({', '.join(times)}))::float8"
         elif table == "contradiction_authority":
-            at = ("(SELECT extract(epoch FROM max(l.created_at))::float8 "
+            at = ("(SELECT extract(epoch FROM min(l.created_at))::float8 "
                   f"FROM zmem_passive.memory_link l WHERE {_CONTRADICTION_LINKS})")
         elif table in _TIME_OF:
             parent, column, key = _TIME_OF[table]

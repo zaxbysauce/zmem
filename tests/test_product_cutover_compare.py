@@ -10,6 +10,7 @@ import contextlib
 import json
 import sqlite3
 import sys
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest import mock
 
@@ -222,6 +223,34 @@ def test_work_after_the_cut_is_not_a_difference_from_before_it():
             "_new_memory": (late, {}, {"missing": 1, "lineage": 1}),
             "_evidence_and_link": (late, {}, {"lineage": 1, "other_records": 1}),
             "old": ({"unexpected_differences"}, {"lineage": 2}, {})}, found
+
+
+def test_a_late_second_link_does_not_hide_a_lost_contradiction():
+    """An import can leave a contradiction with one direction. Its record is as
+    old as its first link, also when a time has an offset."""
+    from storelib import links
+
+    def _at(text, hours):
+        moment = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        return moment.astimezone(timezone(timedelta(hours=hours))).isoformat()
+
+    link = "INSERT INTO memory_link VALUES (?, ?, 'contradicts', 0.5, ?)"
+    found = []
+    # With these offsets, the older time sorts last as text.
+    for first, second in ((BEFORE, AFTER), (_at(BEFORE, 14), _at(AFTER, -12))):
+        with _case() as case:
+            base = case.store("source", 2)
+            with contextlib.closing(sqlite3.connect(base)) as conn:
+                links._ensure_contradiction_authority(conn)
+                conn.commit()
+            case.change(base, (link, (_id(2), _id(1), first)),
+                        ("INSERT INTO contradiction_authority VALUES (?, ?, 'pending')",
+                         (_id(1), _id(2))))
+            lost = case.copy(base, "lost", "DELETE FROM contradiction_authority")
+            case.change(base, (link, (_id(1), _id(2), second)))
+            report, _ = case.compare(case.manifest(base), lost)
+            found.append((_totals(report["unexpected"]), _totals(report["uncertain"])))
+    assert found == [({"lineage": 1}, {"lineage": 1})] * 2, found
 
 
 if __name__ == "__main__":
