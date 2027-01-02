@@ -565,6 +565,20 @@ class QueueAgainstTheEngineTests(_PreparedOpsCase):
         ).fetchone()[:], (3, 3))
         self.assertEqual(self._flush(), ([], None))
 
+    def test_a_blocked_child_stays_for_a_delivered_parent_only(self):
+        """Item 88: the other flush can also get ``duplicate``."""
+        for status, kept in (("committed", True), ("duplicate", True),
+                             ("rejected", False)):
+            parent = self._queue(f"Parent note, {status}.")
+            child = self._queue(f"Child note, {status}.", parent)
+            opqueue.mark_receipts("local", [{"op_id": parent, "status": status}])
+            opqueue.mark_receipts("local", [{
+                "op_id": child, "status": "blocked",
+                "error": "dependency_not_committed"}])
+            self.assertEqual(self._outcomes()[parent][0], status)
+            self.assertEqual(self._outcomes()[child][0],
+                             "pending" if kept else "blocked", status)
+
     def test_two_flushes_of_the_same_rows_apply_them_once(self):
         """Item 88: the second flush runs before the first one marks its rows."""
         texts = ["Parent note about amber.", "Child note about cobalt."]

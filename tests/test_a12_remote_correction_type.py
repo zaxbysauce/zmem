@@ -719,6 +719,37 @@ console.log(JSON.stringify(seen));
     assert leaked == [], leaked
 
 
+def test_deepseek_plugin_reports_a_correction_that_is_too_large():
+    """Issue #772 item 66."""
+    client, _hub_dir = _case("plugin-too-large")
+    done = _run_plugin(client.parent, _client_env(client), """
+const handlers = {};
+const ctx = {on: (n, f) => { (handlers[n] ??= []).push(f); },
+             tools: {register: () => {}}};
+const m = await import(process.argv[1]);
+await m.plugin(ctx);
+const state = globalThis.__zmemDsPluginState;
+const text = 'No, always use the project setting.' + ' word'.repeat(840000);
+for (const turn of [1, 2]) {
+  state.lastCaptureResult = null;
+  await handlers['agent/pre-step'][0]({agent: {id: 'one'}, messages: []},
+    async () => ({kind: 'enter', messages: [{source: {kind: 'user'},
+      content: [{type: 'text', text}]}]}));
+  const until = Date.now() + 30000;
+  while (!state.lastCaptureResult && Date.now() < until)
+    await new Promise(r => setTimeout(r, 50));
+}
+console.log(JSON.stringify(state.lastCaptureResult));
+""")
+    result = json.loads(done.stdout.strip().splitlines()[-1])
+    assert result and result["reason"] == "operation_too_large", result
+    assert result["retryable"] is False, result
+    lines = [line for line in done.stderr.splitlines()
+             if "capture refused" in line]
+    assert len(lines) == 1 and "too large" in lines[0], done.stderr[-400:]
+    assert "ZMEM_NAMESPACE" not in lines[0], lines
+
+
 _TWO_STOPS = """
 const handlers = {};
 const ctx = {on: (n, f) => { (handlers[n] ??= []).push(f); },
