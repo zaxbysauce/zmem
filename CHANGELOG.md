@@ -85,6 +85,36 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   ([#768](https://github.com/zaxbysauce/zmem/issues/768)). When a renewal is sent again,
   it reports a failed procedure retirement again and does not lose it.
 
+- **A secret rescan reaches installed procedures, and large queues get sent**
+  ([#772](https://github.com/zaxbysauce/zmem/issues/772)):
+  - `rescan-secrets --apply` moves an installed procedure out of use when one of
+    its memories was redacted, withdrawn or got new tags. It exits with 6 and
+    names the procedure when it cannot do that.
+  - It names the new place of each procedure that it moved. The moved copy keeps
+    its text, so it can still hold a secret.
+  - It names skills from `promote` whose memory is no longer live, and `zmem-*`
+    skills that it cannot check. It does not move or delete them.
+  - The flush to a hub also splits the queue by size. Only a write that is too
+    large alone is refused.
+  - `ops-flush --local` sends `depends_on`, and an operation can name an
+    operation of an earlier batch.
+  - The queue keeps the ID of a known operation as it is. Before, it masked the
+    ID as a possible secret, so the hub could not find the operation.
+  - A queued operation with a damaged `depends_on` is refused alone. Before, the
+    local flush applied it without its dependency.
+  - An operation that the hub refuses no longer stops each later flush.
+
+- **`purge` and read-only commands handle three rare cases**
+  ([#772](https://github.com/zaxbysauce/zmem/issues/772)):
+  - `purge --scrub-backups` prints a WARNING when the only proof that a backup is
+    clean can be a copy of the record of the store.
+  - If `purge` cannot withdraw an old "clean" record, it leaves the backups as
+    they are, so the next run can still search for the text.
+  - When `purge` finds leftover text of one ID, another ID that was not searched
+    keeps its `partial` mark.
+  - On Windows, a command no longer fails at once when another command is just
+    removing the `-wal` file of the store. It tries again for a moment.
+
 - **OpenCode loads the ZMem plugin, and memory stays for a whole user turn**
   ([#618](https://github.com/zaxbysauce/zmem/issues/618)). Run `npm ci` in the
   folder `opencode-plugin`, and add that folder to `plugin` in the OpenCode
@@ -241,9 +271,10 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 - **Store schema 21**
   ([#738](https://github.com/zaxbysauce/zmem/issues/738)). Update all ZMem clients
-  that share a store before the first new client opens it, and back up the store.
-  The first new client upgrades it, and older clients then refuse it. To go back,
-  restore the backup.
+  that share a store before the first new client opens it. That client upgrades
+  the store, and older clients then refuse it. Make the backup with the older
+  version, before the first new client opens the store. To go back, follow the
+  steps in [CUTOVER.md](CUTOVER.md).
 
 ## [0.176.1](https://github.com/zaxbysauce/zmem/compare/v0.176.0...v0.176.1) (2026-12-29)
 

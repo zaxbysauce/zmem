@@ -2159,6 +2159,12 @@ and never prints the token value.
 explicit gate that installs the reviewed skill into Codex, Claude Code, Zcode,
 and OpenCode skill directories. Promotion is never an unattended hook action.
 
+Both files hold the full text of the lesson. ZMem does not update or delete them
+later: when the lesson is redacted or purged, delete the review file (in
+`promotion-candidates/` beside the store, or in `ZMEM_PROMOTION_REVIEW_DIR`) and the
+installed copies yourself. `rescan-secrets --apply` names the installed copies,
+but not the review file.
+
 Issue #505: independently of the ladder below, an expired lesson or one whose
 `taint` is `untrusted_web` is never a candidate, and `promote --id` refuses
 such a row (exit 2, the reason on stderr, nothing written). `--id` overrides
@@ -2823,7 +2829,44 @@ scanned store stays byte-identical. `--apply` redacts each candidate via
 carrying `update_of`) in ONE transaction; any policy refusal or dedup fold
 rolls the whole batch back (exit 2, store untouched). The tombstoned
 predecessor keeps its plaintext (FTS-indexed, `--as-of` reachable) — run
-`purge` (below) on the reported ids for durable removal. A stored row whose source_ref carries a case-variant `KNOWLEDGE:` prefix (`KNOWLEDGE:`/`Knowledge:`, mirrored by the write-path guards since the prefix-agreement fix) is quarantined as a pointer with no live redacted successor — the tombstoned predecessor keeps its plaintext, so `purge` on the reported ids is the durable-removal step for that shape too.
+`purge` (below) on the reported ids for durable removal.
+
+After the commit, `--apply` checks every installed procedure (issue #772), also
+when no row needs a redaction. A procedure is a skill that was built on memories.
+It is moved out of use when it is revoked, or when one of its memories was
+changed: redacted, withdrawn, purged, given new tags, or its evidence changed. A
+success memory that is marked as violated also counts. So a procedure can move although `ids` does not
+name its memory. Its text is NOT deleted: it stays in `<skills dir>-retired/`, and
+in the `procedure` table of the store. stderr gives the new path. Delete the
+moved folder yourself if it has the secret.
+
+The reply has an extra field for each thing that is open:
+
+- `procedure_retirement_error: procedure_retirement_incomplete`, with exit **6**:
+  any redaction is committed, but a procedure could not be moved and can still be
+  active. stderr names it. Fix the cause and run the same command again. It can
+  exit 6 again without a redaction, until the procedure is moved.
+- `procedure_retirement_error: edited skill kept active: <names>`, with exit 0: a
+  user changed these copies, so they stay. stderr gives their paths. Check them
+  yourself.
+- `promoted_skills_outdated`, with exit 0: the paths of active skills from
+  `promote` whose memory is no longer live in this store: changed, redacted,
+  withdrawn or purged. They have no manifest, so ZMem does not move them. Check them, and delete them if they have the secret.
+  They are named on each run until you delete them.
+- `promoted_skills_not_checked`, with exit 0: `zmem-*` skills that have no manifest
+  and do not say which memory they came from, or that cannot be read.
+
+Exit **2** means that nothing was changed. This check does not cover:
+
+- the text of a procedure or of a promoted skill. Only the state of its memories
+  counts. A procedure is screened for secrets only when it is created, with the
+  rules of that time;
+- the copies in the `-retired` folders, and the review files of `promote`;
+- skills in a directory that `ZMEM_SKILLS_DIRS` or the default list does not name
+  now, skills with a manifest of another store, and renamed copies;
+- `--dry-run`, which does not look at skills.
+
+A stored row whose source_ref carries a case-variant `KNOWLEDGE:` prefix (`KNOWLEDGE:`/`Knowledge:`, mirrored by the write-path guards since the prefix-agreement fix) is quarantined as a pointer with no live redacted successor — the tombstoned predecessor keeps its plaintext, so `purge` on the reported ids is the durable-removal step for that shape too.
 
 ### embedding-health — print embedding lane health as JSON (issue #131)
 ```
@@ -2943,7 +2986,10 @@ What one purge does:
     residue. `quoted`: the same, but it printed a "still quotes" WARNING.
     Residue removes the word. A file that fails its integrity check gets none.
     For the live store, residue in the ledgers removes it too, and so does a
-    search or a word list that failed.
+    search or a word list that failed. If the store takes no write for that,
+    the backups are not scrubbed (exit 5 or 6). An old word can then still be
+    there: do not trust it. The next run needs the text of the backups, so keep
+    them and use the same `--scrub-backups` directory.
   - A backup with residue or a warning that never listed the id gets an entry
     (with `quoted` for a warning). A clean backup without the row is not
     changed.
@@ -2954,7 +3000,21 @@ What one purge does:
 
   A retry that has no text trusts `verified` or `quoted` (and repeats the
   shared-word WARNING). It does not cover a text that came back after that
-  search. While the live entry says `partial`, no backup record is trusted. A
+  search. A scrub gives the entry in a backup a later time than the live entry
+  has. A record that is not later can be a copy from the store, so the backup
+  gets a "not searched" WARNING for that id (exit 0): it can hold a text that
+  came back. Check that backup, or delete it.
+
+  Limit: a copied record can also be later than the live entry. Then there is
+  no WARNING, and the backup can still hold the text. This can occur when:
+  - a restore brought back a store with an older entry. The restore saves the
+    store of that time, with the later entry, as `prerestore-*`;
+  - a second store uses the same backup directory;
+  - the clock of the computer went back.
+
+  In these cases, check the backups yourself, or delete them.
+
+  While the live entry says `partial`, no backup record is trusted. A
   backup without the row is then, as one that lists the id without a word,
   compacted and reported NOT verified (exit **6**). If the live entry has a
   word, delete every backup that is named, run the command again (that removes

@@ -26,7 +26,7 @@ import embed_profiles  # noqa: E402
 from schema_meta import normalize_content  # noqa: E402
 
 
-class OpsPreparedStagingTests(unittest.TestCase):
+class _PreparedOpsCase(unittest.TestCase):
     def setUp(self):
         # Some neighboring suites reload storelib between tests.
         from storelib import ops, schema
@@ -67,6 +67,135 @@ class OpsPreparedStagingTests(unittest.TestCase):
     def apply(self, batch):
         return self.ops.apply_ops(self.conn, batch, default_principal=self.principal)["receipts"]
 
+
+class EarlierBatchTests(_PreparedOpsCase):
+    """Issue #772 items 62 and 70: an op names an op of an earlier batch."""
+
+    def _as(self, name, batch, **scope):
+        principal = self.ops.LegacyPrincipal()
+        for key, value in scope.items():
+            setattr(principal, key, value)
+        return self.ops.apply_ops(
+            self.conn, batch, principal=name,
+            principal_lookup=lambda _name: principal)["receipts"]
+
+    def _add(self, op_id, content, namespace="project:ops-staged"):
+        return {"op_id": op_id, "op": "add",
+                "args": {"namespace": namespace, "content": content}}
+
+    def _live(self, memory_id):
+        return self.conn.execute(
+            "SELECT superseded_at FROM memory WHERE id=?", (memory_id,)
+        ).fetchone()[0] is None
+
+    def test_update_and_supersede_find_their_op_of_an_earlier_batch(self):
+        [one, two] = self._as("p-a", [self._add("one", "Alpha parent note."),
+                                      self._add("two", "Omega second thing.")])
+        changed = self._as("p-a", [
+            {"op_id": "up", "op": "update", "depends_on": "one", "args": {
+                "id_or_dep": "one", "content": "Alpha parent, corrected."}},
+            {"op_id": "down", "op": "supersede", "args": {
+                "id_or_dep": "two", "reason": "it is obsolete"}}])
+        self.assertEqual([(r["status"], r.get("error")) for r in changed],
+                         [("committed", None)] * 2)
+        self.assertEqual(self.preparations[-1], ("Alpha parent, corrected.", False))
+        self.assertEqual([self._live(r["canonical_id"]) for r in (one, two)],
+                         [False, False])
+        self.assertEqual(changed[1]["canonical_id"], two["canonical_id"])
+        # The result of an update is a parent too, in a third batch.
+        [last] = self._as("p-a", [{"op_id": "end", "op": "invalidate", "args": {
+            "id_or_dep": "up", "reason": "wrong"}}])
+        self.assertEqual((last["status"], last["canonical_id"]),
+                         ("committed", changed[0]["canonical_id"]))
+
+    def test_the_op_of_another_principal_stays_unknown(self):
+        [parent] = self._as("p-a", [self._add("theirs", "A private parent.")])
+        for name in ("p-b", ""):
+            batch = [
+                {"op_id": "up", "op": "update", "args": {
+                    "id_or_dep": "theirs", "content": "Taken over."}},
+                {"op_id": "down", "op": "supersede", "args": {
+                    "id_or_dep": "theirs", "reason": "taken over"}},
+                {**self._add("dep", "Depends on theirs."), "depends_on": "theirs"}]
+            got = self._as(name, batch) if name else self.apply(batch)
+            self.assertEqual(
+                [(r["status"], r["error"], r["canonical_id"]) for r in got],
+                [("rejected", "target_missing", None)] * 2
+                + [("blocked", "dependency_not_committed", None)], name)
+        self.assertTrue(self._live(parent["canonical_id"]))
+
+    def test_the_namespace_and_capability_checks_see_the_found_memory(self):
+        [parent] = self._as("p-a", [
+            self._add("moved", "An outside parent.", "project:outside")])
+        self.preparations.clear()
+
+        def change(op_id, kind, text):
+            return {"op_id": op_id, "op": kind, "args": {
+                "id_or_dep": "moved", text: "Not allowed."}}
+
+        got = self._as("p-a", [change("up", "update", "content"),
+                               change("down", "supersede", "reason")],
+                       scoped=True, namespaces=frozenset({"project:inside"}))
+        self.assertEqual([r.get("error") for r in got],
+                         ["namespace_not_allowed"] * 2)
+        got = self._as("p-a", [change("up", "update", "content")],
+                       capabilities=frozenset({"write"}))
+        self.assertEqual(got[0].get("error"), "capability_denied")
+        self.assertEqual(self.preparations, [])
+        self.assertTrue(self._live(parent["canonical_id"]))
+
+    def test_a_memory_id_keeps_its_meaning(self):
+        [memory] = self._as("p-a", [self._add("seed", "The memory itself.")])
+        # A client can choose the ID of a memory as the ID of its op.
+        [other] = self._as("p-a", [
+            self._add(memory["canonical_id"], "Unrelated second subject.")])
+        [done] = self._as("p-a", [{"op_id": "end", "op": "supersede", "args": {
+            "id_or_dep": memory["canonical_id"], "reason": "obsolete"}}])
+        self.assertEqual(done["canonical_id"], memory["canonical_id"])
+        self.assertTrue(self._live(other["canonical_id"]))
+
+    def test_a_refused_op_is_not_a_parent(self):
+        [keeper] = self._as("p-a", [self._add("keep", "A plain fact.")])
+        refused = self._add("no", "A plain fact.")
+        refused["args"]["expiry_class"] = "setting"
+        [refusal] = self._as("p-a", [refused])
+        # The ledger has this refusal, with the ID of the memory.
+        self.assertEqual((refusal["status"], refusal["canonical_id"]),
+                         ("rejected", keeper["canonical_id"]), refusal)
+        got = self._as("p-a", [
+            {"op_id": "down", "op": "supersede", "args": {
+                "id_or_dep": "no", "reason": "obsolete"}},
+            {**self._add("dep", "Needs the refused one."), "depends_on": "no"}])
+        self.assertEqual([r.get("error") for r in got],
+                         ["target_missing", "dependency_not_committed"])
+        self.assertTrue(self._live(keeper["canonical_id"]))
+
+    def test_an_id_that_sqlite_cannot_store_does_not_stop_the_batch(self):
+        got = self._as("p-a", [
+            {**self._add("dep", "Needs a bad ID."), "depends_on": "x\ud800"},
+            {"op_id": "down", "op": "supersede", "args": {
+                "id_or_dep": "x\ud800", "reason": "obsolete"}},
+            self._add("good", "A good note.")])
+        self.assertEqual([(r["status"], r.get("error")) for r in got], [
+            ("blocked", "dependency_not_committed"), ("rejected", "bad_op"),
+            ("committed", None)])
+
+    def test_a_replay_retries_the_retirement_for_the_found_memory(self):
+        from storelib import procedures
+        [parent] = self._as("p-a", [self._add("one", "Alpha parent note.")])
+        change = [{"op_id": "up", "op": "update", "args": {
+            "id_or_dep": "one", "content": "Alpha parent, corrected."}}]
+        [first] = self._as("p-a", change)
+        self.assertEqual(first["status"], "committed", first)
+        with patch.object(procedures, "reconcile_for_memory",
+                          return_value={"failed": []}) as reconcile:
+            [again] = self._as("p-a", change)
+        self.assertEqual(again["status"], "duplicate")
+        self.assertEqual({call.args[1] for call in reconcile.call_args_list},
+                         {parent["canonical_id"], first["canonical_id"]})
+
+
+class OpsPreparedStagingTests(_PreparedOpsCase):
     def test_same_batch_update_stages_locally_before_the_outer_transaction(self):
         batch = [
             {"op_id": "add-a", "op": "add", "args": {

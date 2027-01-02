@@ -55,6 +55,7 @@ import shutil
 import sqlite3
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 
@@ -87,6 +88,7 @@ def _is_wal_store(store: Path) -> bool:
 
 _STAGE_PREFIX = "zmem-readonly-copy-"
 _STAGE_TTL_S = 3600.0
+_DENIED_WAIT_S = 0.1
 
 
 def _sweep_stale_stages(now: float | None = None) -> None:
@@ -398,7 +400,11 @@ def open_readonly(store_path: Path | str,
         # ok. Detect it: re-copy the main file after the residue and refuse
         # (bounded retries) when the two main copies differ — a difference
         # proves the main file changed mid-copy.
+        denied: PermissionError | None = None
         for _attempt in range(3):
+            if denied is not None:
+                time.sleep(_DENIED_WAIT_S)
+                denied = None
             # Review round 2 probe: a stale staged -journal from a previous
             # attempt is auto-replayed by SQLite onto the fresh main copy,
             # rolling back pages committed after that journal was written —
@@ -419,13 +425,19 @@ def open_readonly(store_path: Path | str,
                             residue,
                             Path(str(staged_store)
                                  + residue.name[len(store.name):]))
-                    except FileNotFoundError as exc:
+                    except (FileNotFoundError, PermissionError) as exc:
                         # A final writer can checkpoint and remove a WAL or
                         # journal after exists() but before copyfile opens
                         # the source. Retry the bounded snapshot from fresh
                         # inputs; preserve errors for any other missing path.
+                        # Windows denies a file that is being deleted until
+                        # its last handle closes: that is the same race
+                        # (#772). Never go on without the file: its committed
+                        # rows would be missing.
                         if exc.filename != os.fspath(residue):
                             raise
+                        if isinstance(exc, PermissionError):
+                            denied = exc
                         residue_disappeared = True
                         break
             if residue_disappeared:
@@ -446,6 +458,8 @@ def open_readonly(store_path: Path | str,
             if not moved:
                 break
         else:
+            if denied is not None:
+                raise denied
             raise ReadOnlyStoreError(
                 "store kept changing while the private snapshot was staged; "
                 "retry when the store is quiet")

@@ -37,6 +37,10 @@ _LINE_CAP = 200
 # The hub refuses any batch over 256 ops (mcp_server apply_ops) — the
 # flush chunks to that limit so a large backlog drains instead of wedging.
 FLUSH_CHUNK = 256
+# The hub refuses a request above 4 MiB, and its apply-ops an input above it
+# (issue #772). The reserve is for the envelope of the request, and for the type
+# and tags that ``flush`` writes into old captures after it has counted them.
+FLUSH_MAX_BYTES = 4 * 1024 * 1024 - 16 * 1024
 REFUSAL_STATUSES = ("rejected", "blocked")
 _OP_FIELDS = ("op_id", "op", "args", "depends_on", "client_seq")
 NAMESPACE_SECRET_LIKE = "namespace_secret_like"
@@ -514,7 +518,8 @@ def _partition_by_age(entries: list[dict[str, Any]], max_age_days: float
     return kept, expired, retired
 
 
-def _redact_args(args: Mapping[str, Any]) -> dict[str, Any]:
+def _redact_args(args: Mapping[str, Any],
+                 op_ids: "tuple[str, ...]" = ()) -> dict[str, Any]:
     """Redact EVERY string arg before disk (the module contract says the
     ENTRIES are redacted, not two privileged keys — a secret in tags or
     source_ref would otherwise sit on disk for up to the retention
@@ -523,7 +528,11 @@ def _redact_args(args: Mapping[str, Any]) -> dict[str, Any]:
     ``namespace`` stays as it is. It is an identity and often a path, and a
     marker in it would put several projects under one name on the hub (issue
     #698). ``enqueue`` refuses a namespace that holds a credential, and
-    ``_mask_refused_name`` masks it in an entry that is already here."""
+    ``_mask_refused_name`` masks it in an entry that is already here.
+
+    An operation ID looks like a secret (32 hex characters). A target that is
+    one of ``op_ids`` stays, or the hub could not find that operation (issue
+    #772). The queue file already holds these IDs as plain text."""
     if str(_SCRIPTS_DIR) not in sys.path:
         sys.path.insert(0, str(_SCRIPTS_DIR))
     from redaction import is_hex_session_ref, redact_training_text
@@ -531,7 +540,9 @@ def _redact_args(args: Mapping[str, Any]) -> dict[str, Any]:
     for key, value in args.items():
         if key == "namespace" or (
                 key == "source_ref" and isinstance(value, str)
-                and is_hex_session_ref(value)):
+                and is_hex_session_ref(value)) or (
+                key in ("id_or_dep", "id") and isinstance(value, str)
+                and value in op_ids):
             out[key] = value
         elif isinstance(value, str):
             redacted, _count = redact_training_text(value)
@@ -576,14 +587,29 @@ def deliverable(value: Any) -> bool:
     return True
 
 
+def valid_dependency(value: Any) -> bool:
+    """False for a ``depends_on`` that is not an operation ID. Without this check
+    an operation could be applied before its dependency (issue #772)."""
+    return value is None or (
+        isinstance(value, str) and value != "" and deliverable(value))
+
+
+def _sent_size(entry: Mapping[str, Any]) -> int:
+    """The bytes of an entry as the hub gives it to apply-ops: one UTF-8 line.
+    Its form in the request is not larger."""
+    line = json.dumps({k: entry.get(k) for k in _OP_FIELDS}, ensure_ascii=False)
+    return len(line.encode("utf-8", "surrogatepass")) + len("\r\n")
+
+
 def _refuse_undeliverable(principal: str, entries: list[dict[str, Any]],
                           env=None) -> bool:
     """Refuse the pending entries that can never reach the hub.
 
     An older client queued a name that ``enqueue`` refuses now, because it knew
     a token only in its real case (issue #698), or an entry is not
-    ``deliverable``. An entry that depends on a refused one is blocked: ``flush``
-    would otherwise look for the refused entry each time and stop there.
+    ``deliverable``, or it is too large for a request of its own (issue #772).
+    An entry that depends on a refused one is blocked: ``flush`` would otherwise
+    look for the refused entry each time and stop there.
     Returns whether an entry changed."""
     receipts: dict[str, dict[str, Any]] = {}
     for entry in entries:
@@ -594,9 +620,13 @@ def _refuse_undeliverable(principal: str, entries: list[dict[str, Any]],
         if isinstance(args, Mapping) and _namespace_has_credential(args):
             receipts[op_id] = {"op_id": op_id, "status": "rejected",
                                "error": NAMESPACE_SECRET_LIKE}
-        elif not deliverable({k: entry.get(k) for k in _OP_FIELDS}):
+        elif (not valid_dependency(dependency)
+              or not deliverable({k: entry.get(k) for k in _OP_FIELDS})):
             receipts[op_id] = {"op_id": op_id, "status": "rejected",
                                "error": "invalid_operation"}
+        elif _sent_size(entry) > FLUSH_MAX_BYTES:
+            receipts[op_id] = {"op_id": op_id, "status": "rejected",
+                               "error": "operation_too_large"}
         elif isinstance(dependency, str) and dependency in receipts:
             receipts[op_id] = {"op_id": op_id, "status": "blocked",
                                "error": "dependency_not_committed"}
@@ -670,7 +700,9 @@ def enqueue(principal: str, op: str, args: Mapping[str, Any],
         entry = {
             "op_id": uuid.uuid4().hex,
             "op": op,
-            "args": _redact_args(args),
+            "args": _redact_args(args, (
+                *_entry_ids(prior_entries),
+                *([depends_on] if isinstance(depends_on, str) else []))),
             "depends_on": depends_on,
             "client_seq": client_seq,
             "status": "pending",
@@ -838,8 +870,9 @@ def _with_expired_total(principal: str, env, result: Optional[dict[str, Any]],
 def flush(principal: str, http, env=None,
           deadline_ms: Optional[int] = None, *,
           absolute_deadline: Optional[float] = None) -> Optional[dict[str, Any]]:
-    """Send the pending batch to the hub apply_ops tool in 256-op chunks
-    under the caller's REMAINING deadline; mark receipts per chunk.
+    """Send the pending batch to the hub apply_ops tool under the caller's
+    REMAINING deadline; mark receipts per chunk. A chunk has at most
+    ``FLUSH_CHUNK`` ops and ``FLUSH_MAX_BYTES``.
 
     The hub request carries NO principal: the authenticated request
     context (the machine's token) IS the identity — a synthetic client-
@@ -868,6 +901,7 @@ def flush(principal: str, http, env=None,
     start = 0
     while start < len(rows):
         chunk = []
+        chunk_bytes = 0
         included = set()
         while start < len(rows):
             row = rows[start]
@@ -889,6 +923,12 @@ def flush(principal: str, http, env=None,
                             queue_ids)
                     seen.add(dependency)
                     ancestor = entries_by_id.get(dependency)
+                    if (ancestor is not None
+                            and ancestor.get("status") in REFUSAL_STATUSES):
+                        # Refused in a flush that broke off before this row. The
+                        # hub now blocks the row; an error here would stop the
+                        # whole queue each time (issue #772).
+                        break
                     if ancestor is None or ancestor.get("status") not in (
                             "pending", "committed", "duplicate"):
                         return _with_expired_total(
@@ -908,13 +948,22 @@ def flush(principal: str, http, env=None,
                 ancestors.reverse()
             additions = [entry for entry in [*ancestors, row]
                          if entry.get("op_id") not in included]
-            if len(chunk) + len(additions) > FLUSH_CHUNK:
+            added_bytes = sum(map(_sent_size, additions))
+            if (len(chunk) + len(additions) > FLUSH_CHUNK
+                    or chunk_bytes + added_bytes > FLUSH_MAX_BYTES):
                 if chunk:
                     break
-                return _with_expired_total(
-                    principal, env,
-                    {"ok": False, "error": "dependency_replay_too_large"},
-                    queue_ids)
+                if len(additions) > FLUSH_CHUNK:
+                    return _with_expired_total(
+                        principal, env,
+                        {"ok": False, "error": "dependency_replay_too_large"},
+                        queue_ids)
+                # Too large with its ancestors, so send the row alone. The hub
+                # finds a committed ancestor in its ledger (issue #772). An
+                # ancestor that is still pending was sent before this row and
+                # waits for a vector: ``mark_receipts`` then keeps both.
+                additions, added_bytes = [row], _sent_size(row)
+            chunk_bytes += added_bytes
             for entry in additions:
                 chunk.append(entry)
                 included.add(entry.get("op_id"))
