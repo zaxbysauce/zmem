@@ -2759,12 +2759,12 @@ def _equal_row_with_pattern(conn, *, namespace: str, mid: str, content: str, tag
 
     rows = conn.execute(
         "SELECT id, content, tags, type FROM memory "
-        "WHERE namespace=? AND content_norm=? AND path_pattern=? "
+        "WHERE namespace=? AND content_norm=? "
         "AND superseded_at IS NULL AND id<>? "
         "AND (source_ref IS NULL OR source_ref NOT LIKE 'knowledge:%') "
         f"{_DURABLE_KEEPER_FILTER if durable_only else ''}"
-        "ORDER BY rowid LIMIT ?",
-        (namespace, _normalize_content(content), pattern, mid,
+        "AND path_pattern=? ORDER BY rowid LIMIT ?",
+        (namespace, _normalize_content(content), mid, pattern,
          SUBJECT_MAX_EXACT_CANDIDATES)).fetchall()
     admitted = _subject_admit([(row, 1.0) for row in rows], tags, type_,
                               emit=False, content=content)

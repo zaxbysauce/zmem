@@ -302,15 +302,15 @@ def _token():
 def test_refused_patterns():
     from storelib.path_pattern import normalize_pattern, usable_pattern
     token = _token()
-    refused = ("", "  ", "/etc/zq/**", "C:/zq/**", "C:zq", "\\\\srv\\zq\\**",
-               "../zq/**", "zq/../b", "zq\\..\\b", "zq\nb", "zq\x07b",
-               "zq/" + "x" * 254, "*", "**", "**/*", "**/*.*", "?*", "./", ".",
-               token + "/**", "zq/" + token)
+    refused = ("", "  ", "/etc/ZQ/**", "C:/ZQ/**", "C:ZQ", "\\\\srv\\ZQ\\**",
+               "../ZQ/**", "ZQ/../b", "ZQ\\..\\b", "ZQ\nb", "ZQ\x07b",
+               "ZQ/" + "x" * 254, "*", "**", "**/*", "**/*.*", "?*", "./", ".",
+               token + "/**", "ZQ/" + token)
     for value in refused:
         try:
             kept = normalize_pattern(value)
         except ValueError as error:
-            assert "zq" not in str(error) and token not in str(error), value
+            assert "ZQ" not in str(error) and token not in str(error), value
         else:
             raise AssertionError((value, kept))
         assert usable_pattern(value) == "", value
@@ -323,10 +323,10 @@ def test_refused_patterns():
     add = ("add", "--namespace", NS, "--type", "lesson", "--content", FIVE[0])
     update = ("update", "--id", rule, "--content", FIVE[1])
     for command in (add, update):
-        for value in ("", "**", "../zq/**", "zq/" + token):
+        for value in ("", "**", "../ZQ/**", "ZQ/" + token):
             done = box.run(*command, "--path-pattern", value)
             assert done.returncode == 2, (command[0], value, done.stdout)
-            assert "zq" not in done.stdout + done.stderr, done.stderr
+            assert "ZQ" not in done.stdout + done.stderr, done.stderr
     both = box.run(*update, "--path-pattern", "a/**", "--clear-path-pattern")
     assert both.returncode == 2, both.stdout
     keyed = box.run(*add, "--capture-mode", "auto", "--path-pattern", FOLDER,
@@ -745,12 +745,13 @@ def test_import():
             assert _import(box, rows, *flags).returncode == 0
             assert box.pattern(rule) == FOLDER
     token = _token()
+    # Upper case: the random name of a scratch folder is lower case.
     lost = dict(mark[0], memory_id=str(uuid.uuid4()))
     for bad in (lost, dict(mark[0], path_pattern="**"),
-                dict(mark[0], path_pattern="/zq/**"),
-                dict(mark[0], path_pattern="zq/" + token),
-                dict(mark[0], path_pattern=["zq"]), dict(mark[0], path_pattern=0),
-                dict(mark[0], path_pattern=None), dict(mark[0], memory_id="zq")):
+                dict(mark[0], path_pattern="/ZQ/**"),
+                dict(mark[0], path_pattern="ZQ/" + token),
+                dict(mark[0], path_pattern=["ZQ"]), dict(mark[0], path_pattern=0),
+                dict(mark[0], path_pattern=None), dict(mark[0], memory_id="ZQ")):
         box = Box()
         strict = _import(box, rows + [bad], "--strict")
         assert strict.returncode != 0, bad
@@ -759,7 +760,7 @@ def test_import():
         assert box.pattern(rule) == "", bad
         assert "malformed line" in done.stderr, (bad, done.stderr)
         for text in (strict.stdout, strict.stderr, done.stdout, done.stderr):
-            assert "zq" not in text and token not in text, text
+            assert "ZQ" not in text and token not in text, text
     # An equal local memory without the pattern does not swallow the row.
     box = Box()
     local = box.add(RULE)
@@ -990,7 +991,7 @@ def test_rescan():
         return json.loads(done.strip().splitlines()[-1])["ids"]
 
     assert rescan("--dry-run") == []
-    box.sql("UPDATE memory SET path_pattern=? WHERE id=?", "zq/" + _token(), rule)
+    box.sql("UPDATE memory SET path_pattern=? WHERE id=?", "ZQ/" + _token(), rule)
     assert rescan("--dry-run") == [rule]
     rescan("--apply")
     assert [p for _, p in _live(box)] == [""], _live(box)

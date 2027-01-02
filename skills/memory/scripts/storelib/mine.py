@@ -2684,9 +2684,8 @@ def cmd_promote_store(conn: sqlite3.Connection, *, from_path: str,
                     "AND superseded_at IS NULL "
                     "AND (source_ref IS NULL OR source_ref NOT LIKE "
                     "'knowledge:%') "
-                    f"AND {pattern_column}=? "
                     f"{_DURABLE_KEEPER_FILTER if durable_only else ''}"
-                    " ORDER BY rowid LIMIT ?",
+                    f"AND {pattern_column}=? ORDER BY rowid LIMIT ?",
                     (validated["namespace"], norm, validated.get("path_pattern", ""),
                      SUBJECT_MAX_EXACT_CANDIDATES + repair_count))
                 admitted_count = 0
