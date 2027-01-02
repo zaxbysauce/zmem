@@ -228,10 +228,10 @@ def _import_pyarrow():
         raise DatasetError("pyarrow is required for export-dataset") from exc
 
 
-def _parquet_schema(family: str, pa):
+def _parquet_schema(family: str, pa, names):
     types = _FAMILY_TYPES[family]
     fields = []
-    for col in _FAMILY_COLUMNS[family]:
+    for col in names:
         if types.get(col) == "double":
             fields.append(pa.field(col, pa.float64()))
         elif types.get(col) == "int64":
@@ -247,10 +247,13 @@ def _write_family(export_dir: Path, family: str, rows: list[dict],
     stem = _FAMILY_FILES[family]
     if fmt == DATASET_FORMAT_PARQUET:
         pa, pq = _import_pyarrow()
-        schema = _parquet_schema(family, pa)
+        # A published older export has checksums over its own columns only, so
+        # a column that none of its rows has must not appear as null.
+        names = [col for col in _FAMILY_COLUMNS[family]
+                 if not rows or any(col in row for row in rows)]
+        schema = _parquet_schema(family, pa, names)
         schema = schema.with_metadata({"created_by": GENERATOR_REVISION.encode()})
-        columns = {col: [row.get(col) for row in rows]
-                   for col in _FAMILY_COLUMNS[family]}
+        columns = {col: [row.get(col) for row in rows] for col in names}
         table = pa.table(columns, schema=schema)
         pq.write_table(table, export_dir / "data" / f"{stem}.parquet",
                        compression="zstd", use_dictionary=False,
