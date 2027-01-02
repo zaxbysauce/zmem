@@ -6,7 +6,9 @@ tests/frozen/run_557_pg_gateway.py runs the statements on a real server.
 """
 from __future__ import annotations
 
+import contextlib
 import json
+import sqlite3
 import sys
 from types import SimpleNamespace
 from unittest import mock
@@ -159,6 +161,67 @@ def test_a_manifest_of_the_first_format_is_not_compared():
         report, blocked = case.compare(manifest, case.copy(source, "good"), CUT)
         assert blocked == {"source_manifest_unsupported"}, blocked
         assert report["unexpected"] is None
+        detail = report["decision"]["blocking"][0]["detail"]
+        assert "cutover plan --manifest-out" in detail, detail
+
+
+def test_work_after_the_cut_is_not_a_difference_from_before_it():
+    """A row without a time column takes the time of the row that made it."""
+    from storelib import links
+
+    def _late_contradiction(path, first, second):
+        with contextlib.closing(sqlite3.connect(path)) as conn:
+            conn.row_factory = sqlite3.Row
+            links.add_link_pair(conn, first, second, "contradicts",
+                                inferred=True, apply_trust=False)
+            conn.commit()
+
+    evidence = ("INSERT INTO evidence(id, session_id, moment, kind, ts, hash, excerpt, "
+                "ref_path) VALUES ('ev', 's', 'm', 'edit', ?, 'h', 'x', 'p')")
+    link = "INSERT INTO memory_link VALUES (?, ?, ?, 0.5, ?)"
+    with _case() as case:
+        base = case.store("source", 4)
+        with contextlib.closing(sqlite3.connect(base)) as conn:
+            links._ensure_contradiction_authority(conn)
+            conn.commit()
+        # A contradiction from before the cut.
+        case.change(base, *((link, (_id(a), _id(b), "contradicts", BEFORE))
+                            for a, b in ((3, 4), (4, 3))),
+                    ("INSERT INTO contradiction_authority VALUES (?, ?, 'pending')",
+                     (_id(3), _id(4))))
+
+        def _between_old(path):
+            _late_contradiction(path, _id(1), _id(2))
+
+        def _new_memory(path):
+            with contextlib.closing(sqlite3.connect(path)) as conn:
+                case.add(conn, _id(5), created=AFTER)
+                conn.commit()
+            _late_contradiction(path, _id(5), _id(1))
+
+        def _evidence_and_link(path):
+            case.change(path, (evidence, (AFTER,)),
+                        ("INSERT INTO memory_evidence VALUES (?, 'ev')", (_id(1),)),
+                        (link, (_id(1), _id(2), "related", AFTER)))
+
+        found = {}
+        for number, work in enumerate((_between_old, _new_memory, _evidence_and_link)):
+            source = case.copy(base, f"worked-{number}")
+            work(source)
+            report, blocked = case.compare(case.manifest(source),
+                                           case.copy(base, f"restored-{number}"))
+            found[work.__name__] = (blocked, _totals(report["unexpected"]),
+                                    _totals(report["uncertain"]))
+        lost = case.copy(base, "lost", "DELETE FROM contradiction_authority",
+                         "DELETE FROM memory_link")
+        report, blocked = case.compare(case.manifest(base), lost)
+        found["old"] = (blocked, _totals(report["unexpected"]), _totals(report["uncertain"]))
+        late = {"uncertain_work"}
+        assert found == {
+            "_between_old": (late, {}, {"lineage": 2}),
+            "_new_memory": (late, {}, {"missing": 1, "lineage": 1}),
+            "_evidence_and_link": (late, {}, {"lineage": 1, "other_records": 1}),
+            "old": ({"unexpected_differences"}, {"lineage": 2}, {})}, found
 
 
 if __name__ == "__main__":

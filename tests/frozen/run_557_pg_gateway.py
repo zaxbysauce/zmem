@@ -400,6 +400,38 @@ def check_cutover(owner, fixture, database):
         report, blocked = compare("copy")
         assert blocked == set(), report
         owner.execute("ALTER DATABASE zmem_cutover_copy RESET ALL")
+        # A contradiction after the cut is late work: its record has no time
+        # of its own and takes the time of its links.
+        with connect_postgres(
+            host="127.0.0.1", port=fixture["port"], dbname="zmem_cutover_copy", user=owner.info.user,
+            password=owner.info.password, sslmode="verify-full", sslrootcert=fixture["ca"],
+            autocommit=True,
+        ) as copy:
+            first, second = copy.execute(
+                "SELECT m.id, n.id FROM zmem_passive.memory m "
+                "JOIN zmem_passive.memory n ON m.id < n.id "
+                "WHERE NOT EXISTS (SELECT FROM zmem_passive.contradiction_authority c "
+                "WHERE c.a = m.id AND c.b = n.id) "
+                "AND NOT EXISTS (SELECT FROM zmem_passive.memory_link l "
+                "WHERE l.relation = 'contradicts' AND (l.src_id = m.id AND l.dst_id = n.id "
+                "OR l.src_id = n.id AND l.dst_id = m.id)) ORDER BY 1, 2 LIMIT 1").fetchone()
+            copy.execute(
+                "INSERT INTO zmem_passive.memory_link "
+                "(src_id, dst_id, relation, score, created_at) VALUES "
+                "(%s, %s, 'contradicts', 0.5, now()), (%s, %s, 'contradicts', 0.5, now())",
+                (first, second, second, first))
+            copy.execute("INSERT INTO zmem_passive.contradiction_authority (a, b, state) "
+                         "VALUES (%s, %s, 'pending')", (first, second))
+            report, blocked = compare("copy")
+            assert blocked == {"uncertain_work"}, report
+            assert report["unexpected"]["lineage"]["total"] == 0, report
+            assert report["uncertain"]["lineage"]["ids"] == sorted(
+                [str(first), str(second)]), report
+            copy.execute("DELETE FROM zmem_passive.contradiction_authority "
+                         "WHERE a = %s AND b = %s", (first, second))
+            copy.execute("DELETE FROM zmem_passive.memory_link WHERE relation = 'contradicts' "
+                         "AND src_id IN (%s, %s) AND dst_id IN (%s, %s)",
+                         (first, second, first, second))
         with connect_postgres(
             host="127.0.0.1", port=fixture["port"], dbname="zmem_cutover_copy", user=owner.info.user,
             password=owner.info.password, sslmode="verify-full", sslrootcert=fixture["ca"],
