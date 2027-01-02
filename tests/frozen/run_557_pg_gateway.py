@@ -330,6 +330,13 @@ def check_cutover(owner, fixture, database):
                   "TO zmem_passive_runtime USING (true)")
     owner.execute("GRANT SELECT (content) ON zmem_passive.memory "
                   "TO zmem_passive_runtime WITH GRANT OPTION")
+    # A score that needs 17 digits shows a lower extra_float_digits; the
+    # payload_hash of a write receipt shows another bytea_output.
+    assert owner.execute(
+        "INSERT INTO zmem_passive.memory_link (src_id, dst_id, relation, score, created_at) "
+        "SELECT min(id::text)::uuid, max(id::text)::uuid, 'derives', 0.30000000000000004, now() "
+        "FROM zmem_passive.memory ON CONFLICT (src_id, dst_id, relation) "
+        "DO UPDATE SET score = excluded.score").rowcount == 1
     # The command reads the tables and columns from the catalog. Compare them
     # with the standard view, so that none is left out.
     from storelib import cutover as product

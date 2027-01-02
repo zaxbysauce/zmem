@@ -123,9 +123,10 @@ _NOT_CHECKED = (
     "attributes and memberships of database roles, rights of other logins, who "
     "granted a right, and default privileges; the hub checks its own role when it "
     "starts",
-    "rights on the database itself, storage options, and the definitions of types, "
-    "views, rules and other objects that the shipped migrations do not make; "
-    "nothing outside schema zmem_passive is examined in PostgreSQL",
+    "rights on the database itself, storage options, sequence parameters, and the "
+    "definitions of types, views, rules and other objects that the shipped "
+    "migrations do not make; nothing outside schema zmem_passive is examined in "
+    "PostgreSQL",
 )
 
 
