@@ -401,7 +401,7 @@ def _enqueue_write(cmd: str, args: Any) -> None:
             op_args["inject_until"] = args.inject_until
     entry = opqueue.enqueue("local", cmd, op_args, env=dict(os.environ))
     if entry.get("status") == "rejected":
-        _refuse(opqueue.NAMESPACE_REFUSAL)
+        _refuse(opqueue.REFUSAL_TEXT[entry["error"]])
     queue_path = opqueue.queue_path("local", env=dict(os.environ))
     print(json.dumps({
         "ok": True,

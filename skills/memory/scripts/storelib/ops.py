@@ -519,6 +519,11 @@ def _strip_attribution(tags: Any) -> str:
     return ",".join(kept)
 
 
+def _malformed_dependency(value: Any) -> bool:
+    """True for a ``depends_on`` that refuses its op (issue #772)."""
+    return value is not None and (not isinstance(value, str) or not value)
+
+
 def _prepare_batch_embeddings(conn, ops, principal, effective, batch_types):
     """Prepare eligible vectors before the batch's single write transaction.
 
@@ -533,7 +538,8 @@ def _prepare_batch_embeddings(conn, ops, principal, effective, batch_types):
         checking_replay = False
         try:
             kind = raw["op"]
-            if kind not in ("add", "capture", "update", "knowledge_link"):
+            if (kind not in ("add", "capture", "update", "knowledge_link")
+                    or _malformed_dependency(raw.get("depends_on"))):
                 continue
             args = raw.get("args") or {}
             if _identity_denied(principal, effective):
@@ -691,7 +697,7 @@ def apply_ops(conn: sqlite3.Connection, ops: list[dict[str, Any]],
             op_id = raw["op_id"]
             kind = raw["op"]
             args = raw.get("args") or {}
-            depends_on = raw.get("depends_on") or None
+            depends_on = raw.get("depends_on")
 
             # The ledger cannot hold this id, so this op was never applied.
             # Its lookup would end the whole batch (issue #768).
@@ -779,13 +785,13 @@ def apply_ops(conn: sqlite3.Connection, ops: list[dict[str, Any]],
                 committed_ids.add(op_id)
                 continue
 
-            # 2. Dependency resolution. A non-string depends_on (an
-            # unvalidated client value) is a per-op bad_op, never a
-            # TypeError that aborts the batch.
+            # 2. Dependency resolution. A depends_on that is not a string or
+            # is empty (an unvalidated client value) refuses this op with the
+            # error of both flushes (issue #772), never the batch.
             if depends_on is not None:
-                if not isinstance(depends_on, str) or not depends_on:
+                if _malformed_dependency(depends_on):
                     receipts.append(_receipt(op_id, kind, "rejected",
-                                             error="bad_op"))
+                                             error="invalid_operation"))
                     continue
                 if (depends_on not in committed_ids
                         and _applied_row(conn, principal, depends_on) is None):

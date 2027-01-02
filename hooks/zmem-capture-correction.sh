@@ -193,7 +193,7 @@ if event_id or sys.argv[2]:
     identity = str(event_id) if event_id else " ".join(safe_text.split()).lower()
     item["dedup_key"] = hashlib.sha256(
         ("hook\0" + sys.argv[3] + "\0" + sys.argv[2] + "\0" + identity).encode("utf-8")).hexdigest()
-_refused = False
+_refused = _too_large = False
 if os.environ.get("ZMEM_REMOTE_URL", "").strip():
     # Consent comes before any write: the text would leave this machine.
     # ZMEM_CAPTURE has the same rule as in the other capture hooks (a trimmed
@@ -224,6 +224,10 @@ if os.environ.get("ZMEM_REMOTE_URL", "").strip():
                      "confidence": confidence,
                      "source_ref": "session:" + sys.argv[2]},
                      env=dict(os.environ), dedup_key=item.get("dedup_key"))
+        _too_large = _entry.get("error") == "operation_too_large"
+        if _too_large:
+            # No request can hold it. Keep it in the local queue below.
+            raise ValueError("operation_too_large")
         _refused = _entry.get("status") == "rejected"
         _ok = _sent = not _refused
     except Exception as _exc:
@@ -264,8 +268,12 @@ if _refused:
     print(json.dumps({"additionalContext": "zmem: correction was not captured; the project namespace looks like a credential. Rename the git remote or the folder, or save the text with store.py add --namespace."}))
 elif not _ok:
     print(json.dumps({"additionalContext": "zmem: correction was not captured; retry after queue contention or capacity is resolved."}))
-elif locals().get("_result", {}).get("evicted_id") is not None:
-    print(json.dumps({"additionalContext": "zmem: correction captured; evicted queue item " + str(_result["evicted_id"])}))
+elif _too_large or locals().get("_result", {}).get("evicted_id") is not None:
+    _note = ("correction is too large to send to the hub; it was kept in the local correction queue"
+             if _too_large else "correction captured")
+    if _result.get("evicted_id") is not None:
+        _note += "; evicted queue item " + str(_result["evicted_id"])
+    print(json.dumps({"additionalContext": "zmem: " + _note}))
 elif os.environ.get("ZMEM_CAPTURE_FEEDBACK", "") == "1":
     _next = "queued for the hub" if locals().get("_sent") else "will be reviewed at closeout"
     print(json.dumps({"additionalContext": "zmem: correction candidate captured (" + _next + ")."}))

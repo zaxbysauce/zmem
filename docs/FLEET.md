@@ -692,21 +692,30 @@ actually assigned. An op of an earlier batch is found in `applied_ops` (issue
   memories, the ops of earlier batches.
 - The namespace and capability checks run on the memory that was found.
 - A dependency that is not committed gives `blocked`, and the queue entry is
-  retired with that receipt. It stays in the queue only while its dependency
-  waits for a vector.
+  retired with that receipt. It stays in the queue in three cases: its dependency
+  waits for a vector, another flush committed the dependency while this flush
+  ran, or the dependency itself stays in the queue for one of these reasons. The
+  next flush sends it again. When the dependency was delivered before
+  this flush began, for example to another store or as another principal, the
+  entry is retired.
+- A dependency that aged out of the queue file does not stop the flush. The hub
+  looks for it in `applied_ops`.
 - An op that names another op only in `id_or_dep` does not wait for it. When the
   named op is not committed, it gets `target_missing` and is not sent again.
 - The queue masks a target that looks like a secret, and an op ID (32 hex
   characters) does. It keeps the ID of an op that is still in the queue file, and
   the ID in `depends_on`. A delivered op stays in the file until it ages out
   (seven days unless configured otherwise). A masked target gets `target_missing`.
-- `ops-enqueue` has no option for `depends_on`. So it can name only an op that is
-  still in the queue file, and the new op does not wait for that op. Only a
-  caller of `opqueue.enqueue` can give `depends_on`.
+- `ops-enqueue --depends-on OP_ID` gives `depends_on`. Use it when `id_or_dep`
+  names an op that is not committed yet, so that the new op waits for it. The
+  command answers `pending` and looks in no store. A later flush gives `blocked`
+  for an unknown `--depends-on`, and `target_missing` for an unknown `id_or_dep`.
 - A `depends_on` that is not text, is empty or is not valid UTF-8 (damaged queue
-  file) is refused with `invalid_operation`. The ops that depend on that op are
-  `blocked`. An ID that nobody knows gives `blocked`.
-- A hub without this change finds only the ops of the same batch.
+  file) is refused with `invalid_operation`. The engine also refuses an empty one
+  from another client, and applies the rest of the batch. The ops that depend on
+  that op are `blocked`. An ID that nobody knows gives `blocked`.
+- A hub without this change finds only the ops of the same batch. An op that
+  names an op of an earlier flush with `--depends-on` is `blocked` there.
 
 Capabilities (#281's deferred enforcement): `update`/`supersede`/
 `invalidate` require `mutate` (or `admin`) for non-legacy principals —
@@ -1027,9 +1036,11 @@ never swallowed or reported at the wrong granularity.
   `invalid_operation` and sends the others. The engine answers `bad_op` for an
   operation ID or a target ID that SQLite cannot store, and applies the rest of
   the batch. A remote flush also splits the queue below the 4 MiB request limit of
-  the hub. It marks an operation that is too large for a request of its own
-  `rejected` with `operation_too_large`, and sends the others (issue #772). An
-  operation that depends on a refused one is `blocked`.
+  the hub. An operation that is too large for a request of its own is refused with
+  `operation_too_large` and is not queued: `ops-enqueue` and a remote write exit
+  2. The correction hook keeps such a text in the local correction queue and says
+  so. A flush marks one that is already in the queue `rejected`, and sends the
+  others (issue #772). An operation that depends on a refused one is `blocked`.
   The hub answers `bad_op` itself when the operation ID, its kind, `depends_on`,
   the target ID, the namespace or an identity field of a `knowledge_link`
   (`target`, `key`, `locator`, `expected_row_id`) is not valid UTF-8.
