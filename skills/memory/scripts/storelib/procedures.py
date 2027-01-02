@@ -11,8 +11,10 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import sqlite3
+import stat
 import sys
 import unicodedata
 import uuid
@@ -73,6 +75,9 @@ def _sha256_bytes(value: bytes) -> str:
 
 
 def _read_bounded(path: Path, limit: int) -> bytes:
+    # To open a named pipe would wait for a writer without end.
+    if not stat.S_ISREG(path.stat().st_mode):
+        raise OSError(f"not a regular file: {path}")
     with path.open("rb") as stream:
         result = stream.read(limit + 1)
     if len(result) > limit:
@@ -880,6 +885,47 @@ def inventory_installed_procedures(
     return records
 
 
+_PROMOTED_FROM = re.compile(r"Promoted from zmem lesson `([^`\n]+)`")
+
+
+def promoted_skills_to_check(
+    conn: sqlite3.Connection, skills_dirs: Iterable[Path]
+) -> tuple[list[str], list[str]]:
+    """The skills that ``promote`` installed and that can hold an old text.
+
+    They have no manifest, so a reconcile cannot move them (issue #772). Returns
+    the paths of those whose source memory is superseded or missing, and the
+    paths that do not say which memory they came from. Read only."""
+    outdated: list[str] = []
+    unchecked: list[str] = []
+    for root in skills_dirs:
+        try:
+            children = sorted(Path(root).iterdir(), key=lambda item: item.name)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError:
+            unchecked.append(str(root))
+            continue
+        for child in children:
+            if not child.name.startswith("zmem-") or _read_manifest(child) is not None:
+                continue
+            try:
+                text = _read_bounded(child / SKILL_NAME, 131072).decode("utf-8", "replace")
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            except (OSError, ProcedureError):
+                text = ""
+            # The text of the memory can quote this line too, so check each ID.
+            ids = set(_PROMOTED_FROM.findall(text))
+            if not ids:
+                unchecked.append(str(child))
+            elif any(conn.execute(
+                    "SELECT 1 FROM memory WHERE id=? AND superseded_at IS NULL",
+                    (memory_id,)).fetchone() is None for memory_id in ids):
+                outdated.append(str(child))
+    return outdated, unchecked
+
+
 def _matches_installation(path: Path, recorded: sqlite3.Row | tuple) -> bool:
     """Check the entire owned tree, including the exact manifest bytes."""
     try:
@@ -1115,7 +1161,8 @@ def reconcile_for_memory(conn: sqlite3.Connection, memory_id: str,
     return reconcile_memory_procedures(conn, memory_id, quiet)
 
 
-def reconcile_all_installed_procedures(conn: sqlite3.Connection) -> dict[str, list[str]]:
+def reconcile_all_installed_procedures(conn: sqlite3.Connection,
+                                       quiet: bool = False) -> dict[str, list[str]]:
     """Recheck owned installations after a bulk edit or on operator request."""
     result: dict[str, list[str]] = {"retired": [], "preserved": [], "failed": []}
     if conn.execute(
@@ -1126,6 +1173,6 @@ def reconcile_all_installed_procedures(conn: sqlite3.Connection) -> dict[str, li
     ids = conn.execute(
         "SELECT DISTINCT procedure_id FROM procedure_installation ORDER BY procedure_id"
     ).fetchall()
-    result = _reconcile_each(conn, ids)
+    result = _reconcile_each(conn, ids, quiet)
     result.pop("kept")  # operator output keeps its three keys
     return result
