@@ -1762,7 +1762,12 @@ def init_db(conn: sqlite3.Connection, *, track_content_norm: bool = True) -> Non
             -- TRUST_VIOLATION_FLOOR_DROP to trust_score (signal untouched).
             applied_count   INTEGER NOT NULL DEFAULT 0,
             violated_count  INTEGER NOT NULL DEFAULT 0,
-            state_rev       INTEGER NOT NULL DEFAULT 0
+            state_rev       INTEGER NOT NULL DEFAULT 0,
+            -- v21 (issue #738): optional file pattern relative to the project
+            -- folder (storelib/path_pattern.py), or '' for none. Its partial
+            -- index is made in _migrate_v21, because an older table lacks the
+            -- column here.
+            path_pattern    TEXT NOT NULL DEFAULT ''
         );
         CREATE INDEX IF NOT EXISTS idx_memory_namespace ON memory(namespace);
         CREATE INDEX IF NOT EXISTS idx_memory_live ON memory(superseded_at) WHERE superseded_at IS NULL;
@@ -2406,6 +2411,54 @@ def _migrate_v20(conn: sqlite3.Connection) -> None:
         _install_state_revision_trigger(conn)
         conn.execute(
             "UPDATE meta SET value='20' WHERE key=?",
+            (SCHEMA_VERSION_KEY,),
+        )
+        if own_transaction:
+            conn.commit()
+        else:
+            conn.execute(f"RELEASE SAVEPOINT {savepoint}")
+    except Exception:
+        if own_transaction:
+            conn.rollback()
+        else:
+            try:
+                conn.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
+            finally:
+                conn.execute(f"RELEASE SAVEPOINT {savepoint}")
+        raise
+
+
+def _migrate_v21(conn: sqlite3.Connection) -> None:
+    """Add memory.path_pattern (#738) and applied_ops.changed (#768).
+
+    ``changed`` says if the first application of an add or capture changed the
+    row that it answers with, which was there before. It does not count a
+    neighbour that got tags. NULL is an op that an older version recorded.
+    """
+    savepoint = "zmem_v21_path_pattern"
+    own_transaction = not conn.in_transaction
+    if own_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+    else:
+        conn.execute(f"SAVEPOINT {savepoint}")
+    try:
+        if "path_pattern" not in {
+                row[1] for row in conn.execute("PRAGMA table_info(memory)")}:
+            conn.execute(
+                "ALTER TABLE memory ADD COLUMN path_pattern TEXT NOT NULL DEFAULT ''"
+            )
+        for ddl in _APPLIED_OPS_SCHEMA_DDL:  # A store without it still opens.
+            conn.execute(ddl)
+        if "changed" not in {
+                row[1] for row in conn.execute("PRAGMA table_info(applied_ops)")}:
+            conn.execute("ALTER TABLE applied_ops ADD COLUMN changed INTEGER")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_memory_path_pattern "
+            "ON memory(namespace) "
+            "WHERE path_pattern != '' AND superseded_at IS NULL"
+        )
+        conn.execute(
+            "UPDATE meta SET value='21' WHERE key=?",
             (SCHEMA_VERSION_KEY,),
         )
         if own_transaction:
@@ -4091,6 +4144,8 @@ def migrate(conn: sqlite3.Connection, *, track_content_norm: bool = True) -> tup
         _migrate_v19(conn)
     if ver < 20:
         _migrate_v20(conn)
+    if ver < 21:
+        _migrate_v21(conn)
 
     # Version-independent evidence-first lookup index: this repairs existing
     # v14 stores without a version bump and is idempotent on every open.

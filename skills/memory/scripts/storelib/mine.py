@@ -2436,6 +2436,7 @@ _PROMOTE_COLUMNS = (
     "signal", "ingestion_ts", "valid_from", "valid_until", "update_of",
     "taint", "superseded_at", "supersede_reason",
     "merged_from", "trust_score", "applied_count", "violated_count", "state_rev",
+    "path_pattern",
 )
 
 # PRR-015: associated (non-derivable) tables promoted alongside memory rows —
@@ -2577,6 +2578,7 @@ def cmd_promote_store(conn: sqlite3.Connection, *, from_path: str,
     # Lazy import avoids a module-level cycle (sync imports write; mine is
     # imported by cli alongside both).
     from storelib import generation as _store_generation
+    from storelib.path_pattern import has_column, usable_pattern
     from storelib.schema import _commit, _normalize_content
     from storelib.sync import _ingest_row, _validate_sync_row, _is_purged
     from storelib.write import _DURABLE_KEEPER_FILTER
@@ -2649,6 +2651,7 @@ def cmd_promote_store(conn: sqlite3.Connection, *, from_path: str,
     dry_live_model: dict[str, dict] = {}
     dry_tombstoned: set[str] = set()
     if dry_run:
+        pattern_column = "path_pattern" if has_column(conn) else "''"
         try:
             dry_skip_ids = {
                 r[0] for r in conn.execute("SELECT id FROM memory")}
@@ -2668,7 +2671,8 @@ def cmd_promote_store(conn: sqlite3.Connection, *, from_path: str,
             order: destination-original rows (rowid-ascending, bounded by
             SUBJECT_MAX_EXACT_CANDIDATES, pointer-excluded, #376 subject
             fall-through) before earlier simulated landings (insertion
-            order). Pointer-rows never fold (identity-bearing)."""
+            order). Pointer-rows never fold (identity-bearing), and rows with
+            different path patterns never merge."""
             from storelib import subject as _subject
             from storelib.write import (SUBJECT_MAX_EXACT_CANDIDATES,
                                         _has_knowledge_prefix)
@@ -2681,8 +2685,8 @@ def cmd_promote_store(conn: sqlite3.Connection, *, from_path: str,
                     "AND (source_ref IS NULL OR source_ref NOT LIKE "
                     "'knowledge:%') "
                     f"{_DURABLE_KEEPER_FILTER if durable_only else ''}"
-                    " ORDER BY rowid LIMIT ?",
-                    (validated["namespace"], norm,
+                    f"AND {pattern_column}=? ORDER BY rowid LIMIT ?",
+                    (validated["namespace"], norm, validated.get("path_pattern", ""),
                      SUBJECT_MAX_EXACT_CANDIDATES + repair_count))
                 admitted_count = 0
                 for _r in _rows:
@@ -2704,6 +2708,7 @@ def cmd_promote_store(conn: sqlite3.Connection, *, from_path: str,
                     continue
                 if (_k["namespace"] != validated["namespace"]
                         or _k["content_norm"] != norm
+                        or _k["path_pattern"] != validated.get("path_pattern", "")
                         or (durable_only and _k["expiring"])
                         or _has_knowledge_prefix(_k["source_ref"])):
                     continue
@@ -2727,6 +2732,12 @@ def cmd_promote_store(conn: sqlite3.Connection, *, from_path: str,
                 print(f"[zmem] promote-store: would skip one malformed row "
                       f"({exc})")
             continue
+        # The validator drops this key: on the JSONL wire it is its own record.
+        if obj.get("path_pattern"):
+            validated["path_pattern"] = usable_pattern(obj["path_pattern"])
+            if not validated["path_pattern"]:
+                print(f"[zmem] promote-store: {validated['id']} lands without "
+                      "its path pattern, which is not allowed")
         # Track which optional fields the VALIDATOR defaulted (absent from
         # the source), so --dry-run can summarize the shape change honestly.
         for key in ("taint", "valid_until", "update_of", "supersede_reason"):
@@ -2786,6 +2797,7 @@ def cmd_promote_store(conn: sqlite3.Connection, *, from_path: str,
                 "tags": validated.get("tags"),
                 "type": validated.get("type"),
                 "source_ref": validated.get("source_ref"),
+                "path_pattern": validated.get("path_pattern", ""),
                 "expiring": has_expiry_table and pair is not None,
                 "simulated": True}
             continue

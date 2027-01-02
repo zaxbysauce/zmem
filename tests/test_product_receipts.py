@@ -30,7 +30,7 @@ CONTENT = "private receipt test content should never appear in status"
 
 
 class Reader:
-    schema_version = 20
+    schema_version = 21
 
 
 class Writer:

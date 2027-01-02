@@ -134,6 +134,7 @@ _WRITE_REFUSALS: dict[str, tuple[tuple[str, Any], ...]] = {
         ("no_dedup", False), ("inspect_spelling", None),
         ("include_outcome", False),
         ("occurred_start", ""), ("occurred_end", ""), ("mentioned_at", ""),
+        ("path_pattern", None),
     ),
     "update": (
         ("confidence", None), ("evidence", None), ("reason", None),
@@ -142,6 +143,7 @@ _WRITE_REFUSALS: dict[str, tuple[tuple[str, Any], ...]] = {
         # explicit --no-dedup must refuse loudly here rather than queue a
         # foldable update with the flag silently dropped (mirrors add).
         ("no_dedup", False),
+        ("path_pattern", None), ("clear_path_pattern", None),
     ),
     "supersede": (("expected_namespace", None),),
     "invalidate": (("expected_namespace", None),),

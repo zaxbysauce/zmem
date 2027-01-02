@@ -152,11 +152,12 @@ class SchemaCompatGateTest(unittest.TestCase):
         # v18 (#178): the additive `event`/`memory_occurrence` release moves
         # SUPPORTED to 18 and REOPENS the additive window at parity.
         # v20 adds a watched memory column and trigger, so older writers must
-        # refuse rather than create untracked state changes.
-        self.assertEqual(self.schema.SUPPORTED_SCHEMA_VERSION, 20)
-        self.assertEqual(self.schema.FORWARD_COMPAT_SCHEMA_VERSION, 20)
-        self.assertEqual(meta.SUPPORTED_SCHEMA_VERSION, 20)
-        self.assertEqual(meta.FORWARD_COMPAT_SCHEMA_VERSION, 20)
+        # refuse rather than create untracked state changes. v21 adds the path
+        # pattern, which an older writer would lose.
+        self.assertEqual(self.schema.SUPPORTED_SCHEMA_VERSION, 21)
+        self.assertEqual(self.schema.FORWARD_COMPAT_SCHEMA_VERSION, 21)
+        self.assertEqual(meta.SUPPORTED_SCHEMA_VERSION, 21)
+        self.assertEqual(meta.FORWARD_COMPAT_SCHEMA_VERSION, 21)
 
 
     def _build_pre_v18_store(self):
@@ -211,7 +212,7 @@ class SchemaCompatGateTest(unittest.TestCase):
         the refusal contract is unchanged at the new boundary."""
         import schema_meta as meta
         store = self._build_pre_v18_store()
-        self.assertEqual(self._store_version(store), "20")
+        self.assertEqual(self._store_version(store), "21")
         with patch.object(self.schema, "SUPPORTED_SCHEMA_VERSION", 15),              patch.object(self.schema, "FORWARD_COMPAT_SCHEMA_VERSION", 15),              patch.object(meta, "SUPPORTED_SCHEMA_VERSION", 15),              patch.object(meta, "FORWARD_COMPAT_SCHEMA_VERSION", 15):
             try:
                 self.schema.connect()
@@ -219,7 +220,7 @@ class SchemaCompatGateTest(unittest.TestCase):
             except RuntimeError as exc:
                 self.assertIn("ZMEM_ALLOW_NEWER_SCHEMA=1", str(exc))
                 self.assertIn("schema_version", str(exc))
-        self.assertEqual(self._store_version(store), "20")
+        self.assertEqual(self._store_version(store), "21")
 
     def test_allow_newer_schema_override_proceeds_without_downgrade(self):
         """Issue #175 AC4: ZMEM_ALLOW_NEWER_SCHEMA=1 proceeds on the newer
@@ -230,7 +231,7 @@ class SchemaCompatGateTest(unittest.TestCase):
         import schema_meta as meta
         from contextlib import redirect_stderr
         store = self._build_pre_v18_store()
-        self.assertEqual(self._store_version(store), "20")
+        self.assertEqual(self._store_version(store), "21")
         os.environ["ZMEM_ALLOW_NEWER_SCHEMA"] = "1"
         with patch.object(self.schema, "SUPPORTED_SCHEMA_VERSION", 15),              patch.object(self.schema, "FORWARD_COMPAT_SCHEMA_VERSION", 15),              patch.object(meta, "SUPPORTED_SCHEMA_VERSION", 15),              patch.object(meta, "FORWARD_COMPAT_SCHEMA_VERSION", 15):
             self.schema._schema_compat._warned = False
@@ -244,7 +245,7 @@ class SchemaCompatGateTest(unittest.TestCase):
         self.assertEqual(buf.getvalue().count("WARNING"), 1,
                          f"expected exactly one WARNING, got: {buf.getvalue()!r}")
         self.assertIn("ZMEM_ALLOW_NEWER_SCHEMA=1", buf.getvalue())
-        self.assertEqual(self._store_version(store), "20")
+        self.assertEqual(self._store_version(store), "21")
 
 
 class OlderClientOnNewerStoreTest(unittest.TestCase):
@@ -499,32 +500,32 @@ class OlderV16ClientOnV18StoreTest(unittest.TestCase):
             else:
                 os.environ[k] = v
 
-    def test_forward19_client_refuses_v20_store(self):
-        """Schema v20 changes memory write semantics, so a v19 client refuses
+    def test_forward20_client_refuses_v21_store(self):
+        """A v20 client would lose a path pattern on a write, so it refuses
         the current store rather than proceeding through a compatibility window."""
         import schema_meta
         schema = self._schema
         store = os.environ["ZMEM_STORE"]
-        self.assertEqual(self._store_version(store), "20",
-                         "precondition: the current code builds a v20 store")
-        with patch.object(schema, "SUPPORTED_SCHEMA_VERSION", 19), \
-             patch.object(schema, "FORWARD_COMPAT_SCHEMA_VERSION", 19), \
-             patch.object(schema_meta, "SUPPORTED_SCHEMA_VERSION", 19), \
-             patch.object(schema_meta, "FORWARD_COMPAT_SCHEMA_VERSION", 19):
+        self.assertEqual(self._store_version(store), "21",
+                         "precondition: the current code builds a v21 store")
+        with patch.object(schema, "SUPPORTED_SCHEMA_VERSION", 20), \
+             patch.object(schema, "FORWARD_COMPAT_SCHEMA_VERSION", 20), \
+             patch.object(schema_meta, "SUPPORTED_SCHEMA_VERSION", 20), \
+             patch.object(schema_meta, "FORWARD_COMPAT_SCHEMA_VERSION", 20):
             with self.assertRaisesRegex(RuntimeError, "schema_version") as caught:
-                schema._schema_compat(20, store)
+                schema._schema_compat(21, store)
             self.assertIn("ZMEM_ALLOW_NEWER_SCHEMA", str(caught.exception))
         # Nothing was written to the store by the refused open.
-        self.assertEqual(self._store_version(store), "20")
+        self.assertEqual(self._store_version(store), "21")
 
-    def test_v16_maintenance_client_refuses_v20_store(self):
+    def test_v16_maintenance_client_refuses_v21_store(self):
         import sqlite3
 
         import schema_meta
         schema = self._schema
         store = os.environ["ZMEM_STORE"]
-        self.assertEqual(self._store_version(store), "20",
-                         "precondition: the current code builds a v20 store")
+        self.assertEqual(self._store_version(store), "21",
+                         "precondition: the current code builds a v21 store")
 
         # State revisions are not forward-compatible with older writers, so
         # the simulated v16 client must refuse this schema rather than write.
@@ -533,8 +534,8 @@ class OlderV16ClientOnV18StoreTest(unittest.TestCase):
              patch.object(schema_meta, "SUPPORTED_SCHEMA_VERSION", 16), \
              patch.object(schema_meta, "FORWARD_COMPAT_SCHEMA_VERSION", 19):
             with self.assertRaisesRegex(RuntimeError, "schema_version"):
-                schema._schema_compat(20, store)
-        self.assertEqual(self._store_version(store), "20")
+                schema._schema_compat(21, store)
+        self.assertEqual(self._store_version(store), "21")
 
     @staticmethod
     def _store_version(store) -> str:
