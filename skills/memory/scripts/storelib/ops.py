@@ -691,7 +691,7 @@ def apply_ops(conn: sqlite3.Connection, ops: list[dict[str, Any]],
             op_id = raw["op_id"]
             kind = raw["op"]
             args = raw.get("args") or {}
-            depends_on = raw.get("depends_on") or None
+            depends_on = raw.get("depends_on")
 
             # The ledger cannot hold this id, so this op was never applied.
             # Its lookup would end the whole batch (issue #768).
@@ -777,13 +777,13 @@ def apply_ops(conn: sqlite3.Connection, ops: list[dict[str, Any]],
                 committed_ids.add(op_id)
                 continue
 
-            # 2. Dependency resolution. A non-string depends_on (an
-            # unvalidated client value) is a per-op bad_op, never a
-            # TypeError that aborts the batch.
+            # 2. Dependency resolution. A depends_on that is not a string or
+            # is empty (an unvalidated client value) refuses this op with the
+            # error of both flushes (issue #772), never the batch.
             if depends_on is not None:
                 if not isinstance(depends_on, str) or not depends_on:
                     receipts.append(_receipt(op_id, kind, "rejected",
-                                             error="bad_op"))
+                                             error="invalid_operation"))
                     continue
                 if (depends_on not in committed_ids
                         and _applied_row(conn, principal, depends_on) is None):

@@ -270,6 +270,14 @@ An `apply-ops` receipt can have `warning_codes`: `tags_truncated` when tags were
 left out, and `expiry_not_applied` when an active row kept its own expiry. The
 status stays `committed`. A `duplicate` receipt does not repeat the codes.
 
+`store.py ops-enqueue --op KIND --args JSON [--depends-on OP_ID] [--dedup-key
+KEY]` puts one operation in the write queue and prints its `op_id`. With
+`--depends-on`, the operation is applied only after the operation with that ID
+was committed. Without it, an operation that names an uncommitted one in
+`id_or_dep` is refused for good with `target_missing`. An ID that the store does
+not know gives `blocked`. The command exits with 2 and queues nothing when the
+operation is too large for one request to a hub (4 MiB). See `docs/FLEET.md`.
+
 `store.py purge --scrub-backups` uses the same default backup directory as
 `backup` and `restore` when `--out-dir` is omitted. The resolved directory
 is printed before scrubbing. An explicit directory must be an existing local

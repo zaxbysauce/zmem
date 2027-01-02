@@ -27,6 +27,8 @@ export function noteCaptureRefusal(sessionId, reason) {
   try {
     console.error("[zmem] capture refused session="
       + safeField(sessionId, 128) + " reason=" + safeField(reason, 64)
-      + "; set ZMEM_NAMESPACE to another project name");
+      + (reason === "operation_too_large"
+        ? "; the text is too large to send to the hub"
+        : "; set ZMEM_NAMESPACE to another project name"));
   } catch { /* fail-open */ }
 }

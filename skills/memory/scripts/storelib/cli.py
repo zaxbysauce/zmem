@@ -1372,10 +1372,17 @@ def _cmd_ops_enqueue(args) -> int:
             return 2
     else:
         dk = None
-    entry = _opqueue.enqueue(principal, args.op, op_args,
+    depends_on = args.depends_on
+    if depends_on is not None:
+        depends_on = depends_on.strip()
+        if not _opqueue.valid_dependency(depends_on):
+            print("[zmem] ops-enqueue: --depends-on must be an operation ID; "
+                  "nothing was queued", file=sys.stderr)
+            return 2
+    entry = _opqueue.enqueue(principal, args.op, op_args, depends_on=depends_on,
                              env=dict(os.environ), dedup_key=dk)
     if entry.get("status") == "rejected":
-        print("[zmem] ops-enqueue: " + _opqueue.NAMESPACE_REFUSAL,
+        print("[zmem] ops-enqueue: " + _opqueue.REFUSAL_TEXT[entry["error"]],
               file=sys.stderr)
         return 2
     out = {"ok": True, "op_id": entry.get("op_id"), "op": args.op,
@@ -6167,6 +6174,10 @@ def _build_parser(only: str | None = None):
     p_ops_enq.add_argument("--dedup-key", dest="dedup_key", type=str,
                            default=None,
                            help="64-hex replay suppression key")
+    p_ops_enq.add_argument("--depends-on", dest="depends_on", type=str,
+                           default=None,
+                           help="ID of the operation that must be committed "
+                                "before this one")
     p_ops_enq.add_argument("--json", action="store_true")
     p_ops_flush = _add_parser(
         "ops-flush",
