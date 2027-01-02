@@ -462,10 +462,10 @@ stays in the file, but that capture does not report it. `knowledge check
 When a capture of other text for the same note starts during a capture, the
 delivery record belongs to that one. The first capture leaves the record as it
 is, reports the true state of its own pointer, and adds a `warning` and
-`next_actions`. `journal_state` is the state of the captured text. In a local
-capture it is null when the newest journal entry is for another text. Two local
-captures of the same text at the same time both succeed: one links the version,
-and the other one reports `noop`. When the pointer was withdrawn or restored
+`next_actions`. `journal_state` is the state of the captured text. It is null
+when the newest journal entry is for another text. Two local captures of the
+same text at the same time both succeed: one links the version, and the other
+one reports `noop`. When the pointer was withdrawn or restored
 between their starts, one of them can stop and ask you to repeat it. It does
 not change the records of the other one.
 

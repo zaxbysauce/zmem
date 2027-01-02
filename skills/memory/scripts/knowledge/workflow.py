@@ -1262,7 +1262,6 @@ def capture(*, target_id: str, logical_key: str, text: str,
         http = build_hub_transport(env)
     if cap_status is None:
         cap_status, cap_detail = hub_capability_status(http)
-    entry = journal.entry_for(target_id, logical_key, namespace)
 
     if cap_status != "supported":
         _report_rival(envelope, _record_delivery("pending"))
@@ -1279,7 +1278,7 @@ def capture(*, target_id: str, logical_key: str, text: str,
                 "capability": CAPABILITY,
                 "enqueued": False,
             },
-            "journal_state": entry.state if entry is not None else None,
+            "journal_state": _own_state(),
             "journal_tracked": tracked_journal is not None,
         })
         return envelope
