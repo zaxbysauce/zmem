@@ -75,6 +75,26 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
+- **`store.py cutover compare` finds more differences** (issue #772).
+  - For PostgreSQL it compares column rights, grant options and row policies.
+    Server settings can no longer change a digest.
+  - A queued operation with an unknown status blocks the cutover. A lost old
+    link is reported as an unexpected difference, also when a newer link of the
+    same memory is intact.
+  - The format of a manifest changed, so a manifest from an earlier version is
+    refused. Write a new one with `cutover plan --manifest-out`.
+
+- **`purge` and read-only commands handle three rare cases**
+  ([#772](https://github.com/zaxbysauce/zmem/issues/772)):
+  - `purge --scrub-backups` prints a WARNING when the only proof that a backup is
+    clean can be a copy of the record of the store.
+  - If `purge` cannot withdraw an old "clean" record, it leaves the backups as
+    they are, so the next run can still search for the text.
+  - When `purge` finds leftover text of one ID, another ID that was not searched
+    keeps its `partial` mark.
+  - On Windows, a command no longer fails at once when another command is just
+    removing the `-wal` file of the store. It tries again for a moment.
+
 - **OpenCode loads the ZMem plugin, and memory stays for a whole user turn**
   ([#618](https://github.com/zaxbysauce/zmem/issues/618)). Run `npm ci` in the
   folder `opencode-plugin`, and add that folder to `plugin` in the OpenCode
